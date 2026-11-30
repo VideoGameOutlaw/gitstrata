@@ -4,35 +4,35 @@ import (
 	"encoding/xml"
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/VideoGameOutlaw/gitstrata/internal/analyze"
 )
 
 const (
-	canvasW = 1440.0
-	canvasH = 900.0
-
 	chartX0 = 92.0
 	chartX1 = 1024.0
 	chartY0 = 196.0
 	chartY1 = 684.0
 )
 
-// SVG renders a survey-sheet cross section. When interactive is true, layer
-// groups and legend entries receive data attributes used by the HTML viewer.
+// SVG renders a survey-sheet cross section. When interactive is true, legend
+// entries become buttons for the HTML viewer.
 func SVG(res *analyze.Result, theme string, interactive bool) (string, error) {
 	pal := PaletteFor(theme)
 	styles := StyleLayers(res, pal)
 	samples := BuildSamples(res, 360)
 	geom := NewGeom(samples, len(styles), res.MaxTotal(), chartX0, chartX1, chartY0, chartY1)
 
+	// An image has no reachable children; the viewer's legend has buttons.
+	role := "img"
+	if interactive {
+		role = "group"
+	}
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>`)
-	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" class="gitstrata-svg" data-layers="%d" role="img" aria-labelledby="gs-title gs-desc">`, len(styles))
+	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" class="gitstrata-svg" role="%s" aria-labelledby="gs-title gs-desc">`, role)
 	fmt.Fprintf(&b, `<title id="gs-title">gitstrata: %s</title>`, esc(res.Repo.Name))
 	fmt.Fprintf(&b, `<desc id="gs-desc">A geological cross section of surviving lines of code in %s, from %s to %s.</desc>`,
 		esc(res.Repo.Name), res.FirstDisplayTime().Format("2 January 2006"), res.LastDisplayTime().Format("2 January 2006"))
@@ -48,9 +48,10 @@ func SVG(res *analyze.Result, theme string, interactive bool) (string, error) {
 	fmt.Fprintf(&b, `<rect x="36" y="36" width="1368" height="828" fill="url(#gs-laid)" opacity="0.35"/>`)
 	border(&b, pal)
 	titleBlock(&b, res, pal)
-	chartFrame(&b, res, geom, styles, pal, interactive)
+	chartFrame(&b, res, geom, styles, pal)
 	sideColumn(&b, res, geom, styles, pal)
 	summaryBlock(&b, res, pal)
+	largestStrata(&b, res, styles, pal)
 	legend(&b, res, styles, pal, interactive)
 	footer(&b, res, pal)
 	b.WriteString(`</svg>`)
@@ -133,9 +134,7 @@ func titleBlock(b *strings.Builder, res *analyze.Result, pal Palette) {
 	fmt.Fprintf(b, `<text x="56" y="58" font-family="Georgia, 'Times New Roman', serif" font-size="9.5" letter-spacing="2.6" fill="%s">GEOLOGICAL SURVEY OF A REPOSITORY · SHEET 1</text>`, soft)
 	fmt.Fprintf(b, `<text x="54" y="105" font-family="Georgia, 'Times New Roman', serif" font-size="52" letter-spacing="8" fill="%s">GITSTRATA</text>`, ink)
 	name := res.Repo.Name
-	if len([]rune(name)) > 42 {
-		name = string([]rune(name)[:41]) + "…"
-	}
+	name = clipLabel(name, 42)
 	fmt.Fprintf(b, `<text x="58" y="126" font-family="Georgia, 'Times New Roman', serif" font-size="10.5" letter-spacing="1.4" fill="%s">SURVIVING LINES OF CODE, DRAWN AS STRATA · %s</text>`, soft, esc(strings.ToUpper(name)))
 	fmt.Fprintf(b, `<path d="M56 136H1396" stroke="%s" stroke-width="1.1"/>`, ink)
 	fmt.Fprintf(b, `<path d="M56 140H1396" stroke="%s" stroke-width="0.4"/>`, rule)
@@ -146,22 +145,20 @@ func titleBlock(b *strings.Builder, res *analyze.Result, pal Palette) {
 	rows := []struct{ k, v string }{
 		{"REPOSITORY", res.Repo.Name},
 		{"HEAD", short(res.Repo.Head) + " · " + res.Repo.Branch},
-		{"HISTORY", fmt.Sprintf("%s commits", fmtNum(len(res.Commits)))},
+		{"HISTORY", plural(len(res.Commits), "commit")},
 		{"INTERVAL", strings.ToUpper(res.Interval)},
 	}
 	for i, row := range rows {
 		y := by + 17 + float64(i)*18
-		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="7.2" letter-spacing="1.2" fill="%s">%s</text>`, bx+10, y, soft, row.k)
+		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" letter-spacing="1.2" fill="%s">%s</text>`, bx+10, y, soft, row.k)
 		v := row.v
-		if len([]rune(v)) > 42 {
-			v = string([]rune(v)[:41]) + "…"
-		}
-		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="8.6" fill="%s">%s</text>`, bx+104, y, ink, esc(v))
+		v = clipLabel(v, 42)
+		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="10" fill="%s">%s</text>`, bx+104, y, ink, esc(v))
 	}
 
 }
 
-func chartFrame(b *strings.Builder, res *analyze.Result, g *Geom, styles []LayerStyle, pal Palette, interactive bool) {
+func chartFrame(b *strings.Builder, res *analyze.Result, g *Geom, styles []LayerStyle, pal Palette) {
 	ink := pal.Ink.Hex()
 	soft := pal.Soft.Hex()
 	rule := pal.Rule.Hex()
@@ -180,20 +177,26 @@ func chartFrame(b *strings.Builder, res *analyze.Result, g *Geom, styles []Layer
 		y := g.YForTotal(v)
 		fmt.Fprintf(b, `<path d="M%.0f %.1fH%.0f" stroke="%s" stroke-width="0.4" stroke-dasharray="2 4" opacity="0.34"/>`, chartX0, y, chartX1, rule)
 		fmt.Fprintf(b, `<path d="M%.0f %.1fH%.0f" stroke="%s" stroke-width="0.55"/>`, chartX0-5, y, chartX0, ink)
-		fmt.Fprintf(b, `<text x="%.0f" y="%.1f" text-anchor="end" font-family="Georgia, 'Times New Roman', serif" font-size="8.5" fill="%s">%s</text>`, chartX0-9, y+3, soft, fmtNum(v))
+		fmt.Fprintf(b, `<text x="%.0f" y="%.1f" text-anchor="end" font-family="Georgia, 'Times New Roman', serif" font-size="10" fill="%s">%s</text>`, chartX0-9, y+3, soft, fmtNum(v))
 	}
-	fmt.Fprintf(b, `<text transform="translate(50 %.0f) rotate(-90)" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-size="8" letter-spacing="2" fill="%s">SURVIVING LINES</text>`, (chartY0+chartY1)/2, soft)
+	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9.5" letter-spacing="2" fill="%s">SURVIVING LINES</text>`, chartX0, chartY1+34, soft)
 
 	first := res.FirstDisplayTime()
 	last := res.LastDisplayTime()
 	ticks := AxisTicks(first, last, 9, chartX0, chartX1)
 	for _, t := range ticks {
+		anchor := "middle"
+		if t.X < chartX0+30 {
+			anchor = "start"
+		} else if t.X > chartX1-30 {
+			anchor = "end"
+		}
 		fmt.Fprintf(b, `<path d="M%.1f %.0fV%.0f" stroke="%s" stroke-width="0.35" opacity="0.22"/>`, t.X, chartY0, chartY1, rule)
 		fmt.Fprintf(b, `<path d="M%.1f %.0fV%.0f" stroke="%s" stroke-width="0.55"/>`, t.X, chartY1, chartY1+5, ink)
-		fmt.Fprintf(b, `<text x="%.1f" y="%.0f" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-size="8.2" fill="%s">%s</text>`, t.X, chartY1+18, soft, esc(t.Label))
+		fmt.Fprintf(b, `<text x="%.1f" y="%.0f" text-anchor="%s" font-family="Georgia, 'Times New Roman', serif" font-size="9.5" fill="%s">%s</text>`, t.X, chartY1+18, anchor, soft, esc(t.Label))
 	}
 	fmt.Fprintf(b, `<path d="M%.0f %.0fH%.0fM%.0f %.0fV%.0fM%.0f %.0fV%.0f" stroke="%s" stroke-width="0.9"/>`, chartX0, chartY1, chartX1, chartX0, chartY0, chartY1, chartX1, chartY0, chartY1, ink)
-	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" text-anchor="end" font-family="Georgia, 'Times New Roman', serif" font-size="7.2" letter-spacing="2" fill="%s">TIME</text>`, chartX1, chartY1+34, soft)
+	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" text-anchor="end" font-family="Georgia, 'Times New Roman', serif" font-size="9" letter-spacing="2" fill="%s">TIME</text>`, chartX1, chartY1+34, soft)
 
 	// Strata group. The inner clip is animated by the HTML viewer.
 	fmt.Fprintf(b, `<defs><clipPath id="gs-chart-clip"><rect x="%.0f" y="%.0f" width="%.0f" height="%.0f"/></clipPath><clipPath id="gs-growth-clip"><rect id="gs-growth-rect" x="%.0f" y="%.0f" width="%.0f" height="%.0f"/></clipPath></defs>`,
@@ -207,28 +210,28 @@ func chartFrame(b *strings.Builder, res *analyze.Result, g *Geom, styles []Layer
 			continue
 		}
 		d := areaPath(g, i)
+		if d == "" {
+			continue
+		}
 		fmt.Fprintf(b, `<g class="stratum" data-layer="%d" data-label="%s">`, st.Layer.ID, esc(st.Layer.Label))
 		fmt.Fprintf(b, `<path d="%s" fill="%s"/>`, d, st.Fill.Hex())
 		fmt.Fprintf(b, `<path d="%s" fill="url(#lith-%s)" opacity="0.82"/>`, d, st.Lithology)
 		b.WriteString(`</g>`)
 	}
-	for k := 0; k <= len(styles); k++ {
-		op := 0.42
-		w := 0.45
-		if k == 0 {
-			op = 0.7
-			w = 0.9
-		} else if k == len(styles) {
-			op = 0.82
-			w = 0.95
+	if n := len(g.Samples); n > 0 {
+		// Contacts are the tops of strata; the base and the surface run through.
+		for k := range styles {
+			if from, to, ok := extent(g, k); ok {
+				fmt.Fprintf(b, `<path class="contact" d="%s" fill="none" stroke="%s" stroke-width="0.45" stroke-opacity="0.42"/>`, contactPath(g, k+1, from, to), ink)
+			}
 		}
-		fmt.Fprintf(b, `<path class="contact" d="%s" fill="none" stroke="%s" stroke-width="%.2f" stroke-opacity="%.2f"/>`, contactPath(g, k), ink, w, op)
+		fmt.Fprintf(b, `<path class="contact" d="%s" fill="none" stroke="%s" stroke-width="0.9" stroke-opacity="0.7"/>`, contactPath(g, 0, 0, n-1), ink)
+		fmt.Fprintf(b, `<path class="contact" d="%s" fill="none" stroke="%s" stroke-width="1.1" stroke-opacity="0.9"/>`, contactPath(g, len(styles), 0, n-1), ink)
 	}
-	fmt.Fprintf(b, `<path d="%s" fill="none" stroke="%s" stroke-width="0.9" stroke-opacity="0.8"/>`, contactPath(g, len(styles)), ink)
 
 	// Unconformities.
 	for _, u := range res.Unconformities {
-		x, ok := g.XForTime(u.Time)
+		x, ok := g.XForCommit(u.CommitIndex)
 		if !ok {
 			continue
 		}
@@ -245,11 +248,10 @@ func chartFrame(b *strings.Builder, res *analyze.Result, g *Geom, styles []Layer
 
 	marks := fossils(b, res, g, pal)
 	b.WriteString(`</g></g>`)
-	drawFossilLabels(b, marks, pal)
+	drawFossilLabels(b, placeLabels(marks), pal)
 
 	// Hover surface for the HTML viewer.
-	fmt.Fprintf(b, `<g id="gs-hover" style="display:none"><path id="gs-hover-line" d="" stroke="%s" stroke-width="0.8" stroke-dasharray="2 3"/><rect id="gs-hover-box" x="0" y="0" width="184" height="88" rx="0" fill="%s" fill-opacity="0.96" stroke="%s" stroke-width="0.7"/><text id="gs-hover-title" x="0" y="0" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s"></text><g id="gs-hover-rows"></g></g>`, ink, pal.Paper.Hex(), ink, ink)
-	_ = interactive
+	fmt.Fprintf(b, `<g id="gs-hover" style="display:none"><path id="gs-hover-line" d="" stroke="%s" stroke-width="0.8" stroke-dasharray="2 3"/><rect id="gs-hover-box" x="0" y="0" width="184" height="88" rx="0" fill="%s" fill-opacity="0.96" stroke="%s" stroke-width="0.7"/><text id="gs-hover-title" x="0" y="0" font-family="Georgia, 'Times New Roman', serif" font-size="10" fill="%s"></text><g id="gs-hover-rows"></g></g>`, ink, pal.Paper.Hex(), ink, ink)
 }
 
 func layerMax(id int, samples []Sample) int {
@@ -276,33 +278,49 @@ func niceStep(max, target int) int {
 	return int(10 * mag)
 }
 
+// extent returns the samples between which layer k has lines, widened by one
+// on each side so that its edges close at zero thickness.
+func extent(g *Geom, k int) (from, to int, ok bool) {
+	from, to = -1, -1
+	for i, s := range g.Samples {
+		if k < len(s.Counts) && s.Counts[k] > 0 {
+			if from < 0 {
+				from = i
+			}
+			to = i
+		}
+	}
+	if from < 0 {
+		return 0, 0, false
+	}
+	return max(from-1, 0), min(to+1, len(g.Samples)-1), true
+}
+
 func areaPath(g *Geom, k int) string {
-	var b strings.Builder
-	n := len(g.Samples)
-	if n == 0 {
+	from, to, ok := extent(g, k)
+	if !ok {
 		return ""
 	}
-	fmt.Fprintf(&b, "M%.1f %.1f", g.X[0], g.Bounds[0][k])
-	for i := 1; i < n; i++ {
-		fmt.Fprintf(&b, "L%.1f %.1f", g.X[i], g.Bounds[i][k])
-	}
-	for i := n - 1; i >= 0; i-- {
+	var b strings.Builder
+	line(&b, g, k, from, to, "M")
+	for i := to; i >= from; i-- {
 		fmt.Fprintf(&b, "L%.1f %.1f", g.X[i], g.Bounds[i][k+1])
 	}
 	b.WriteString("Z")
 	return b.String()
 }
 
-func contactPath(g *Geom, k int) string {
+func line(b *strings.Builder, g *Geom, k, from, to int, op string) {
+	for i := from; i <= to; i++ {
+		fmt.Fprintf(b, "%s%.1f %.1f", op, g.X[i], g.Bounds[i][k])
+		op = "L"
+	}
+}
+
+// contactPath draws boundary k over the given samples.
+func contactPath(g *Geom, k, from, to int) string {
 	var b strings.Builder
-	n := len(g.Samples)
-	if n == 0 {
-		return ""
-	}
-	fmt.Fprintf(&b, "M%.1f %.1f", g.X[0], g.Bounds[0][k])
-	for i := 1; i < n; i++ {
-		fmt.Fprintf(&b, "L%.1f %.1f", g.X[i], g.Bounds[i][k])
-	}
+	line(&b, g, k, from, to, "M")
 	return b.String()
 }
 
@@ -327,130 +345,6 @@ func wavyVertical(x, y0, y1 float64, seed int) string {
 	return b.String()
 }
 
-type fossilMark struct {
-	x     float64
-	y     float64
-	tier  int
-	kind  string
-	label string
-}
-
-func fossils(b *strings.Builder, res *analyze.Result, g *Geom, pal Palette) []fossilMark {
-	ink := pal.Ink.Hex()
-	accent := pal.Accent.Hex()
-	seen := make(map[int]bool)
-	var marks []fossilMark
-	add := func(ci int, kind, label string) {
-		if ci < 0 || ci >= len(res.Commits) || seen[ci] || len(marks) >= 16 {
-			return
-		}
-		t := res.Commits[ci].Time
-		x, ok := g.XForTime(t)
-		if !ok {
-			return
-		}
-		seen[ci] = true
-		y := g.TopYAt(x) + 17
-		if y > chartY1-12 {
-			y = chartY1 - 12
-		}
-		if y < chartY0+12 {
-			y = chartY0 + 12
-		}
-		marks = append(marks, fossilMark{x: x, y: y, kind: kind, label: label})
-	}
-	tags := res.Tags
-	if len(tags) > 5 {
-		stride := float64(len(tags)-1) / 4
-		var picked []analyze.Tag
-		for i := 0; i < 5; i++ {
-			picked = append(picked, tags[int(math.Round(float64(i)*stride))])
-		}
-		tags = picked
-	}
-	for _, t := range tags {
-		add(t.CommitIndex, "ammonite", t.Name)
-	}
-	for _, u := range res.Unconformities {
-		add(u.CommitIndex, "trilobite", fmt.Sprintf("U%d", u.Index+1))
-	}
-	if len(res.Commits) > 0 {
-		add(res.DisplayStart, "leaf", "first section")
-		add(len(res.Commits)-1, "star", "HEAD")
-	}
-	maxAdded, maxCI := 0, -1
-	for i := res.DisplayStart; i < len(res.Commits); i++ {
-		if res.Commits[i].Added > maxAdded {
-			maxAdded = res.Commits[i].Added
-			maxCI = i
-		}
-	}
-	if maxCI >= 0 {
-		add(maxCI, "ammonite", "largest deposit")
-	}
-	sort.SliceStable(marks, func(i, j int) bool { return marks[i].x < marks[j].x })
-	for i := range marks {
-		marks[i].tier = i % 3
-	}
-	for i, m := range marks {
-		color := accent
-		if i%3 == 1 {
-			color = ink
-		}
-		drawFossil(b, m.kind, m.x, m.y, color)
-	}
-	return marks
-}
-
-func drawFossilLabels(b *strings.Builder, marks []fossilMark, pal Palette) {
-	soft := pal.Soft.Hex()
-	for _, m := range marks {
-		label := m.label
-		if len([]rune(label)) > 20 {
-			label = string([]rune(label)[:19]) + "…"
-		}
-		ly := 154.0 + float64(m.tier)*14
-		fmt.Fprintf(b, `<path d="M%.1f %.1fV%.1f" stroke="%s" stroke-width="0.4" opacity="0.38"/>`, m.x, ly+3, m.y-7, soft)
-		fmt.Fprintf(b, `<text x="%.1f" y="%.1f" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-size="7" fill="%s">%s</text>`, m.x, ly, soft, esc(label))
-	}
-}
-
-func drawFossil(b *strings.Builder, kind string, x, y float64, color string) {
-	switch kind {
-	case "ammonite":
-		var pts []string
-		for t := 0.0; t <= 6.2; t += 0.28 {
-			r := 0.5 + t*1.05
-			px := x + r*math.Cos(t)
-			py := y + r*math.Sin(t)*0.82
-			pts = append(pts, fmt.Sprintf("%.1f %.1f", px, py))
-		}
-		fmt.Fprintf(b, `<path d="M%s" fill="none" stroke="%s" stroke-width="0.85"/>`, strings.Join(pts, "L"), color)
-		for k := 0; k < 5; k++ {
-			a := float64(k)*1.1 + 0.4
-			fmt.Fprintf(b, `<path d="M%.1f %.1fL%.1f %.1f" stroke="%s" stroke-width="0.45" opacity="0.7"/>`,
-				x+math.Cos(a)*1.2, y+math.Sin(a)*1.0, x+math.Cos(a)*6.2, y+math.Sin(a)*5.1, color)
-		}
-	case "trilobite":
-		fmt.Fprintf(b, `<ellipse cx="%.1f" cy="%.1f" rx="6.8" ry="3.9" fill="none" stroke="%s" stroke-width="0.8"/>`, x, y, color)
-		for k := -4; k <= 4; k++ {
-			fmt.Fprintf(b, `<path d="M%.1f %.1fV%.1f" stroke="%s" stroke-width="0.4" opacity="0.75"/>`, x+float64(k)*1.3, y-3.6, y+3.6, color)
-		}
-		fmt.Fprintf(b, `<path d="M%.1f %.1fL%.1f %.1fM%.1f %.1fL%.1f %.1f" stroke="%s" stroke-width="0.55"/>`, x-6.8, y, x-10, y-3, x+6.8, y, x+10, y-3, color)
-	case "leaf":
-		fmt.Fprintf(b, `<path d="M%.1f %.1fC%.1f %.1f %.1f %.1f %.1f %.1fC%.1f %.1f %.1f %.1f %.1f %.1fZ" fill="none" stroke="%s" stroke-width="0.8"/>`,
-			x, y+6, x-5, y+2, x-5, y-4, x, y-8, x+5, y-4, x+5, y+2, x, y+6, color)
-		fmt.Fprintf(b, `<path d="M%.1f %.1fV%.1f" stroke="%s" stroke-width="0.5"/>`, x, y+6, y-6, color)
-	case "star":
-		fmt.Fprintf(b, `<circle cx="%.1f" cy="%.1f" r="3.4" fill="none" stroke="%s" stroke-width="0.8"/>`, x, y, color)
-		for k := 0; k < 8; k++ {
-			a := float64(k) * math.Pi / 4
-			fmt.Fprintf(b, `<path d="M%.1f %.1fL%.1f %.1f" stroke="%s" stroke-width="0.5"/>`,
-				x+math.Cos(a)*5, y+math.Sin(a)*5, x+math.Cos(a)*7.5, y+math.Sin(a)*7.5, color)
-		}
-	}
-}
-
 func sideColumn(b *strings.Builder, res *analyze.Result, g *Geom, styles []LayerStyle, pal Palette) {
 	ink := pal.Ink.Hex()
 	soft := pal.Soft.Hex()
@@ -458,12 +352,12 @@ func sideColumn(b *strings.Builder, res *analyze.Result, g *Geom, styles []Layer
 	accent := pal.Accent.Hex()
 
 	x0, x1 := 1052.0, 1180.0
-	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="7.2" letter-spacing="1.7" fill="%s">MEASURED SECTION</text>`, x0, chartY0-18, soft)
-	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="7.2" fill="%s">%s lines at head</text>`, x0, chartY0-6, soft, fmtNum(res.Stats.TotalSurviving))
+	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" letter-spacing="1.7" fill="%s">MEASURED SECTION</text>`, x0, chartY0-18, soft)
+	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">%s lines at head</text>`, x0, chartY0-6, soft, fmtNum(res.Stats.TotalSurviving))
 	fmt.Fprintf(b, `<rect x="%.0f" y="%.0f" width="%.0f" height="%.0f" fill="%s" opacity="0.4" stroke="%s" stroke-width="0.6"/>`, x0, chartY0, x1-x0, chartY1-chartY0, pal.Paper2.Hex(), rule)
 
 	cum := 0
-	lastYear := -1
+	lastYear, labelY := -1, math.Inf(1)
 	for _, st := range styles {
 		h := st.Layer.TotalSurviving
 		if h <= 0 {
@@ -478,7 +372,10 @@ func sideColumn(b *strings.Builder, res *analyze.Result, g *Geom, styles []Layer
 		}
 		if year > 0 && lastYear > 0 && year != lastYear {
 			fmt.Fprintf(b, `<path d="M%.0f %.1fH%.0f" stroke="%s" stroke-width="0.5"/>`, x0, yBot, x1+4, ink)
-			fmt.Fprintf(b, `<text x="%.0f" y="%.1f" font-family="Georgia, 'Times New Roman', serif" font-size="6.7" fill="%s">%d</text>`, x1+8, yBot+2.3, soft, lastYear)
+			if labelY-yBot >= 10 {
+				fmt.Fprintf(b, `<text x="%.0f" y="%.1f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">%d</text>`, x1+8, yBot+2.3, soft, lastYear)
+				labelY = yBot
+			}
 		}
 		if year > 0 {
 			lastYear = year
@@ -486,6 +383,9 @@ func sideColumn(b *strings.Builder, res *analyze.Result, g *Geom, styles []Layer
 		fmt.Fprintf(b, `<g class="stratum-mini" data-layer="%d"><rect x="%.0f" y="%.1f" width="%.0f" height="%.1f" fill="%s"/><rect x="%.0f" y="%.1f" width="%.0f" height="%.1f" fill="url(#lith-%s)" opacity="0.82"/></g>`,
 			st.Layer.ID, x0, yTop, x1-x0, yBot-yTop, st.Fill.Hex(), x0, yTop, x1-x0, yBot-yTop, st.Lithology)
 		cum += h
+	}
+	if y := math.Max(g.YForTotal(cum)+10, chartY0+10); lastYear > 0 && labelY-y >= 10 {
+		fmt.Fprintf(b, `<text x="%.0f" y="%.1f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">%d</text>`, x1+8, y, soft, lastYear)
 	}
 	// Present thickness marker.
 	top := g.YForTotal(cum)
@@ -510,7 +410,7 @@ func summaryBlock(b *strings.Builder, res *analyze.Result, pal Palette) {
 	accent := pal.Accent.Hex()
 	x := 1220.0
 	y := chartY0 + 14
-	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="7.4" letter-spacing="1.9" fill="%s">SUMMARY</text>`, x, y-6, accent)
+	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" letter-spacing="1.9" fill="%s">SUMMARY</text>`, x, y-6, accent)
 	y += 10
 	rows := []struct{ k, v string }{
 		{"SURVIVING", fmt.Sprintf("%s lines", fmtNum(res.Stats.TotalSurviving))},
@@ -520,17 +420,15 @@ func summaryBlock(b *strings.Builder, res *analyze.Result, pal Palette) {
 		{"EROSION", erosionText(res.Stats.BiggestErosion)},
 	}
 	for _, row := range rows {
-		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="6.8" letter-spacing="1.1" fill="%s">%s</text>`, x, y, soft, row.k)
+		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" letter-spacing="1.1" fill="%s">%s</text>`, x, y, soft, row.k)
 		y += 12
 		val := row.v
-		if len([]rune(val)) > 30 {
-			val = string([]rune(val)[:29]) + "…"
-		}
-		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">%s</text>`, x, y, ink, esc(val))
+		val = clipLabel(val, 30)
+		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="10" fill="%s">%s</text>`, x, y, ink, esc(val))
 		y += 20
 	}
-	if res.Stats.HalfLife.IsCensored && res.Stats.HalfLife.Total > 0 {
-		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="6.3" fill="%s">* lower bound: survival stayed above 50%%</text>`, x, y-4, soft)
+	if res.Stats.HalfLife.IsCensored && res.Stats.HalfLife.AtLeastDays > 0 {
+		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">* lower bound: survival stayed above 50%%</text>`, x, y-4, soft)
 	}
 }
 
@@ -573,7 +471,7 @@ func legend(b *strings.Builder, res *analyze.Result, styles []LayerStyle, pal Pa
 
 	y := 758.0
 	fmt.Fprintf(b, `<path d="M56 734H1396" stroke="%s" stroke-width="0.55"/>`, rule)
-	fmt.Fprintf(b, `<text x="92" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="7.2" letter-spacing="1.8" fill="%s">LITHOLOGY</text>`, y, accent)
+	fmt.Fprintf(b, `<text x="92" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" letter-spacing="1.8" fill="%s">LITHOLOGY</text>`, y, accent)
 	for i, lith := range Lithologies {
 		col := i % 3
 		row := i / 3
@@ -582,15 +480,15 @@ func legend(b *strings.Builder, res *analyze.Result, styles []LayerStyle, pal Pa
 		fmt.Fprintf(b, `<rect x="%.0f" y="%.0f" width="26" height="13" fill="%s"/>`, x, yy, LithologyColor(lith.ID, pal).Hex())
 		fmt.Fprintf(b, `<rect x="%.0f" y="%.0f" width="26" height="13" fill="url(#lith-%s)" opacity="0.9"/>`, x, yy, lith.ID)
 		fmt.Fprintf(b, `<rect x="%.0f" y="%.0f" width="26" height="13" fill="none" stroke="%s" stroke-width="0.4"/>`, x, yy, rule)
-		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="7.4" fill="%s">%s</text>`, x+32, yy+9, ink, lith.Label)
+		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">%s</text>`, x+32, yy+9, ink, lith.Label)
 	}
 
 	// Strata key.
 	kx := 546.0
-	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="7.2" letter-spacing="1.8" fill="%s">STRATA</text>`, kx, y, accent)
+	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" letter-spacing="1.8" fill="%s">STRATA</text>`, kx, y, accent)
 	if res.Options.By == "period" {
 		if len(styles) == 0 {
-			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="7" fill="%s">No text lines were found in the displayed history.</text>`, kx, y+18, soft)
+			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">No text lines were found in the displayed history.</text>`, kx, y+18, soft)
 		} else {
 			n := 26
 			w := 490.0 / float64(n)
@@ -607,9 +505,9 @@ func legend(b *strings.Builder, res *analyze.Result, styles []LayerStyle, pal Pa
 				fmt.Fprintf(b, `<rect x="%.0f" y="%.0f" width="%.1f" height="14" fill="url(#lith-%s)" opacity="0.7"/>`, kx+float64(i)*w, y+10, w+0.4, st.Lithology)
 			}
 			fmt.Fprintf(b, `<rect x="%.0f" y="%.0f" width="490" height="14" fill="none" stroke="%s" stroke-width="0.5"/>`, kx, y+10, rule)
-			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="6.6" fill="%s">OLDEST</text>`, kx, y+34, soft)
-			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" text-anchor="end" font-family="Georgia, 'Times New Roman', serif" font-size="6.6" fill="%s">YOUNGEST</text>`, kx+490, y+34, soft)
-			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="6.6" fill="%s">Each band is one %s of deposits.</text>`, kx+145, y+34, soft, res.Interval)
+			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">OLDEST</text>`, kx, y+34, soft)
+			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" text-anchor="end" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">YOUNGEST</text>`, kx+490, y+34, soft)
+			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">%s of deposits, one %s each</text>`, kx+175, y+34, soft, plural(len(styles), "layer"), res.Interval)
 		}
 	} else {
 		cols := 3
@@ -631,62 +529,33 @@ func legend(b *strings.Builder, res *analyze.Result, styles []LayerStyle, pal Pa
 			fmt.Fprintf(b, `<rect x="%.0f" y="%.0f" width="14" height="10" fill="url(#lith-%s)" opacity="0.9"/>`, x, yy, st.Lithology)
 			fmt.Fprintf(b, `<rect x="%.0f" y="%.0f" width="14" height="10" fill="none" stroke="%s" stroke-width="0.35"/>`, x, yy, rule)
 			label := st.Layer.Label
-			if len([]rune(label)) > 20 {
-				label = string([]rune(label)[:19]) + "…"
-			}
-			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="7.1" fill="%s">%s</text>`, x+20, yy+8, ink, esc(label))
+			label = clipMiddle(label, 22)
+			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">%s</text>`, x+20, yy+8, ink, esc(label))
 			fmt.Fprintf(b, `</g>`)
 		}
 		if len(styles) > maxShow {
-			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="6.8" fill="%s">+ %d more layers</text>`, kx, y+74, soft, len(styles)-maxShow)
+			fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">first %d of %d</text>`, kx+64, y, soft, maxShow, len(styles))
 		}
 	}
 
 	// Time scale bar.
 	sx := 1090.0
-	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="7.2" letter-spacing="1.8" fill="%s">SCALE</text>`, sx, y, accent)
-	span := res.LastDisplayTime().Sub(res.FirstDisplayTime())
-	years := pickScaleYears(span)
-	bar := 0.0
-	if span > 0 {
-		bar = float64(time.Duration(years)*365*24*time.Hour) / float64(span) * (chartX1 - chartX0)
+	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" letter-spacing="1.8" fill="%s">SCALE</text>`, sx, y, accent)
+	if bar, label := scaleBar(res.LastDisplayTime().Sub(res.FirstDisplayTime())); bar > 0 {
+		fmt.Fprintf(b, `<path d="M%.0f %.0fH%.1fM%.0f %.0fV%.0fM%.1f %.0fV%.0f" stroke="%s" stroke-width="0.8"/>`, sx, y+18, sx+bar, sx, y+13, y+23, sx+bar, y+13, y+23, ink)
+		fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">%s</text>`, sx, y+34, soft, label)
 	}
-	if bar > 240 {
-		bar = 240
-	}
-	if bar < 30 {
-		bar = 30
-	}
-	fmt.Fprintf(b, `<path d="M%.0f %.0fH%.0fM%.0f %.0fV%.0fM%.0f %.0fV%.0f" stroke="%s" stroke-width="0.8"/>`, sx, y+18, sx+bar, sx, y+13, y+23, sx+bar, y+13, y+23, ink)
-	unit := "years"
-	if years == 1 {
-		unit = "year"
-	}
-	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-size="7" fill="%s">%d %s</text>`, sx+bar/2, y+34, soft, years, unit)
-	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="6.4" fill="%s">Horizontal: calendar time</text>`, sx, y+48, soft)
-	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="6.4" fill="%s">Vertical: surviving lines</text>`, sx, y+58, soft)
-}
-
-func pickScaleYears(span time.Duration) int {
-	years := span.Hours() / 24 / 365.25
-	if years <= 0 {
-		return 1
-	}
-	for _, n := range []int{1, 2, 5, 10, 20, 50, 100} {
-		if float64(n) >= years*0.12 {
-			return n
-		}
-	}
-	return 100
+	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">Horizontal: calendar time</text>`, sx, y+48, soft)
+	fmt.Fprintf(b, `<text x="%.0f" y="%.0f" font-family="Georgia, 'Times New Roman', serif" font-size="9" fill="%s">Vertical: surviving lines</text>`, sx, y+58, soft)
 }
 
 func footer(b *strings.Builder, res *analyze.Result, pal Palette) {
 	soft := pal.Soft.Hex()
 	rule := pal.Rule.Hex()
-	fmt.Fprintf(b, `<path d="M56 852H1396" stroke="%s" stroke-width="0.4"/>`, rule)
-	fmt.Fprintf(b, `<text x="56" y="866" font-family="Georgia, 'Times New Roman', serif" font-size="6.6" letter-spacing="1.2" fill="%s">FIG. 1 · PREPARED FROM FIRST-PARENT HISTORY · %s COMMITS · %s SURVIVING LINES · %s</text>`,
-		soft, fmtNum(len(res.Commits)), fmtNum(res.Stats.TotalSurviving), esc(strings.ToUpper(res.Repo.Name)))
-	fmt.Fprintf(b, `<text x="1396" y="866" text-anchor="end" font-family="Georgia, 'Times New Roman', serif" font-size="6.6" letter-spacing="1.2" fill="%s">SHEET 1 OF 1 · AT %s</text>`, soft, res.LastDisplayTime().Format("2006-01-02"))
+	fmt.Fprintf(b, `<path d="M56 838H1396" stroke="%s" stroke-width="0.4"/>`, rule)
+	fmt.Fprintf(b, `<text x="72" y="852" font-family="Georgia, 'Times New Roman', serif" font-size="9" letter-spacing="1.2" fill="%s">FIG. 1 · PREPARED FROM FIRST-PARENT HISTORY · %s · %s · %s</text>`,
+		soft, strings.ToUpper(plural(len(res.Commits), "commit")), strings.ToUpper(plural(res.Stats.TotalSurviving, "surviving line")), esc(strings.ToUpper(clipLabel(res.Repo.Name, 48))))
+	fmt.Fprintf(b, `<text x="1374" y="852" text-anchor="end" font-family="Georgia, 'Times New Roman', serif" font-size="9" letter-spacing="1.2" fill="%s">SHEET 1 OF 1 · AT %s</text>`, soft, res.LastDisplayTime().Format("2006-01-02"))
 }
 
 func short(h string) string {

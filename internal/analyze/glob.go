@@ -11,8 +11,7 @@ import (
 // no slash matches a basename at any depth; a pattern ending in a slash matches
 // everything below that directory.
 type Matcher struct {
-	raw []string
-	re  []*regexp.Regexp
+	re []*regexp.Regexp
 }
 
 // CompileMatcher compiles exclude patterns.
@@ -27,7 +26,6 @@ func CompileMatcher(patterns []string) (*Matcher, error) {
 		if err != nil {
 			return nil, fmt.Errorf("exclude pattern %q: %w", p, err)
 		}
-		m.raw = append(m.raw, p)
 		m.re = append(m.re, re)
 	}
 	return m, nil
@@ -44,14 +42,6 @@ func (m *Matcher) Match(path string) bool {
 		}
 	}
 	return false
-}
-
-// Patterns returns the original patterns.
-func (m *Matcher) Patterns() []string {
-	if m == nil {
-		return nil
-	}
-	return append([]string(nil), m.raw...)
 }
 
 func globToRegex(pattern string) (string, error) {

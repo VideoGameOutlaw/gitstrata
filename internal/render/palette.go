@@ -201,16 +201,6 @@ func hashInt(s string) int {
 	return int(h.Sum32() & 0x7fffffff)
 }
 
-// ThemeColor is the toolbar/browser colour for each theme.
-func ThemeColor(name string) string {
-	switch name {
-	case "night":
-		return "#14181a"
-	default:
-		return "#efe5cf"
-	}
-}
-
 // LithologyColor returns a representative rock colour for a texture swatch.
 func LithologyColor(lith string, pal Palette) RGB {
 	switch pal.Name {

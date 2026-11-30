@@ -14,6 +14,7 @@ type Options struct {
 	Since     *time.Time
 	Exclude   []string
 	Anonymize bool
+	Jobs      int // parallel git workers; 0 chooses
 }
 
 // Validate checks enum-like options.
@@ -44,13 +45,16 @@ type Repo struct {
 	FirstTime   time.Time
 	LastTime    time.Time
 	CommitCount int
+	Redated     int // commits whose committer date contradicts history order
 }
 
 // Commit is one first-parent commit.
 type Commit struct {
 	Index        int
 	Hash         string
-	Time         time.Time
+	Time         time.Time // committer date, corrected to be in order
+	Recorded     time.Time // committer date as recorded; zero if unusable
+	Redated      bool      // Time differs from Recorded
 	Author       string
 	Email        string
 	Subject      string
@@ -82,24 +86,13 @@ type Layer struct {
 	TotalSurviving int
 }
 
-// Snapshot is the state of every layer after one commit.
+// Snapshot is the state after one commit. Its layer counts are stored as
+// differences; see Result.EachCounts and Result.CountsAt.
 type Snapshot struct {
 	CommitIndex int
 	Hash        string
 	Time        time.Time
-	Counts      []int32
 	Total       int
-}
-
-// MaxCount returns the largest layer count in the snapshot.
-func (s Snapshot) MaxCount() int {
-	m := 0
-	for _, v := range s.Counts {
-		if int(v) > m {
-			m = int(v)
-		}
-	}
-	return m
 }
 
 // Tag is a git ref mapped onto the first-parent history.
@@ -174,6 +167,7 @@ type Result struct {
 	DisplayStart   int
 	Timings        Timings
 
+	history history
 	files   map[string]lineage.Rope
 	origins []Origin
 }
@@ -222,14 +216,6 @@ func (r *Result) MaxTotal() int {
 		}
 	}
 	return m
-}
-
-// FinalTotal is the total surviving line count at the last snapshot.
-func (r *Result) FinalTotal() int {
-	if len(r.Snapshots) == 0 {
-		return 0
-	}
-	return r.Snapshots[len(r.Snapshots)-1].Total
 }
 
 // FirstDisplayTime is the timestamp of the first displayed snapshot.

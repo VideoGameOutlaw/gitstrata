@@ -56,3 +56,16 @@ func TestKaplanMeierEmpty(t *testing.T) {
 		t.Fatalf("empty: %+v", km)
 	}
 }
+
+// 24 lines, 12 deaths on distinct days: survival is exactly one half on day 12,
+// which the running product rounds to just above it.
+func TestKaplanMeierExactHalf(t *testing.T) {
+	events := map[int64]int{}
+	for d := 1; d <= 12; d++ {
+		events[day(float64(d))] = 1
+	}
+	km := KaplanMeier(events, map[int64]int{day(100): 12})
+	if km.IsCensored || km.HalfLifeDays != 12 {
+		t.Fatalf("%+v", km)
+	}
+}

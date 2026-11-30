@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/VideoGameOutlaw/gitstrata/internal/analyze"
 )
@@ -42,13 +43,10 @@ func Terminal(res *analyze.Result, theme string, width int, color bool) (string,
 	// Pixel owner per column: -1 means paper.
 	owner := make([][]int32, width)
 	tex := make([][]float64, width)
+	columns := timeColumns(res, width)
+	maxTotal := res.MaxTotal()
 	for x := 0; x < width; x++ {
-		si := 0
-		if width > 1 {
-			si = int(math.Round(float64(x) * float64(len(res.Snapshots)-1) / float64(width-1)))
-		}
-		s := res.Snapshots[si]
-		total := s.Total
+		total := columns[x].total
 		owner[x] = make([]int32, pixels)
 		tex[x] = make([]float64, pixels)
 		for p := 0; p < pixels; p++ {
@@ -57,9 +55,12 @@ func Terminal(res *analyze.Result, theme string, width int, color bool) (string,
 			if total <= 0 {
 				continue
 			}
-			fromBottom := (float64(pixels-p) - 0.5) / float64(pixels) * float64(total)
+			fromBottom := (float64(pixels-p) - 0.5) / float64(pixels) * float64(maxTotal)
+			if fromBottom >= float64(total) {
+				continue // above the surface
+			}
 			cum := 0.0
-			for k, c := range s.Counts {
+			for k, c := range columns[x].counts {
 				if fromBottom < cum+float64(c) {
 					owner[x][p] = int32(k)
 					lith := ""
@@ -70,11 +71,6 @@ func Terminal(res *analyze.Result, theme string, width int, color bool) (string,
 					break
 				}
 				cum += float64(c)
-			}
-			if owner[x][p] < 0 && len(s.Counts) > 0 {
-				k := len(s.Counts) - 1
-				owner[x][p] = int32(k)
-				tex[x][p] = textureFactor(styles[k].Lithology, x, p)
 			}
 		}
 	}
@@ -110,7 +106,7 @@ func Terminal(res *analyze.Result, theme string, width int, color bool) (string,
 
 	// Time axis.
 	fmt.Fprintln(&b, strings.Repeat("-", width))
-	ticks := AxisTicks(res.FirstDisplayTime(), res.LastDisplayTime(), maxInt(2, width/13), 0, float64(width-1))
+	ticks := AxisTicks(res.FirstDisplayTime(), res.LastDisplayTime(), max(2, width/13), 0, float64(width-1))
 	labelLine := make([]rune, width)
 	for i := range labelLine {
 		labelLine[i] = ' '
@@ -126,7 +122,10 @@ func Terminal(res *analyze.Result, theme string, width int, color bool) (string,
 			continue
 		}
 		if start+len([]rune(label)) > width {
-			continue
+			start = width - len([]rune(label))
+			if start <= lastEnd+1 {
+				continue
+			}
 		}
 		for i, r := range []rune(label) {
 			labelLine[start+i] = r
@@ -142,14 +141,48 @@ func Terminal(res *analyze.Result, theme string, width int, color bool) (string,
 		b.WriteByte('\n')
 	}
 	b.WriteByte('\n')
-	b.WriteString(truncate(fmt.Sprintf("surviving %s lines · deposited %s · %s commits · %s layers",
-		fmtNum(res.Stats.TotalSurviving), fmtNum(res.Stats.TotalDeposited), fmtNum(len(res.Commits)), fmtNum(len(res.Layers))), width))
+	b.WriteString(truncate(fmt.Sprintf("surviving %s · deposited %s · %s · %s",
+		plural(res.Stats.TotalSurviving, "line"), fmtNum(res.Stats.TotalDeposited), plural(len(res.Commits), "commit"), plural(len(res.Layers), "layer")), width))
 	b.WriteByte('\n')
 	b.WriteString(truncate(fmt.Sprintf("half-life %s · oldest %s", halfLifeText(res.Stats.HalfLife), oldestText(res.Stats.Oldest)), width))
 	b.WriteByte('\n')
-	b.WriteString(truncate("erosion "+erosionText(res.Stats.BiggestErosion)+" · Kaplan-Meier with right censoring", width))
+	erosion := "erosion " + erosionText(res.Stats.BiggestErosion)
+	if long := erosion + " · Kaplan-Meier with right censoring"; len([]rune(long)) <= width {
+		erosion = long
+	}
+	b.WriteString(truncate(erosion, width))
 	b.WriteByte('\n')
 	return b.String(), nil
+}
+
+type column struct {
+	total  int
+	counts []int32
+}
+
+// timeColumns samples the section at evenly spaced dates, so that a column and
+// the axis label below it stand for the same time.
+func timeColumns(res *analyze.Result, width int) []column {
+	first, last := res.FirstDisplayTime(), res.LastDisplayTime()
+	span := last.Sub(first)
+	idx := make([]int, width)
+	at := 0
+	for x := range idx {
+		t := last
+		if span > 0 && x < width-1 {
+			t = first.Add(time.Duration(float64(span) * float64(x) / float64(width-1)))
+		}
+		for at+1 < len(res.Snapshots) && !res.Snapshots[at+1].Time.After(t) {
+			at++
+		}
+		idx[x] = at
+	}
+	counts := res.CountsAt(idx)
+	out := make([]column, width)
+	for x, i := range idx {
+		out[x] = column{total: res.Snapshots[i].Total, counts: counts[x]}
+	}
+	return out
 }
 
 func pixelColor(owner int32, factor float64, styles []LayerStyle, pal Palette) RGB {
@@ -207,6 +240,8 @@ func legendLines(res *analyze.Result, styles []LayerStyle, width int, color bool
 		label string
 		style LayerStyle
 		total int
+		first int // layers of a period group
+		last  int
 	}
 	var entries []entry
 	if res.Options.By == "period" {
@@ -215,6 +250,8 @@ func legendLines(res *analyze.Result, styles []LayerStyle, width int, color bool
 			style LayerStyle
 			best  int
 			total int
+			first int
+			last  int
 		}
 		byYear := make(map[int]*yearAgg)
 		for _, st := range styles {
@@ -224,7 +261,7 @@ func legendLines(res *analyze.Result, styles []LayerStyle, width int, color bool
 			}
 			a := byYear[y]
 			if a == nil {
-				a = &yearAgg{year: y, style: st, best: -1}
+				a = &yearAgg{year: y, style: st, best: -1, first: st.Layer.ID}
 				byYear[y] = a
 			}
 			if st.Layer.TotalSurviving > a.best {
@@ -232,6 +269,7 @@ func legendLines(res *analyze.Result, styles []LayerStyle, width int, color bool
 				a.style = st
 			}
 			a.total += st.Layer.TotalSurviving
+			a.last = st.Layer.ID
 		}
 		var years []int
 		for y := range byYear {
@@ -247,7 +285,7 @@ func legendLines(res *analyze.Result, styles []LayerStyle, width int, color bool
 			if a.year < 0 {
 				label = "basement"
 			}
-			entries = append(entries, entry{label: label, style: a.style, total: a.total})
+			entries = append(entries, entry{label: label, style: a.style, total: a.total, first: a.first, last: a.last})
 		}
 	} else {
 		for _, st := range styles {
@@ -255,14 +293,16 @@ func legendLines(res *analyze.Result, styles []LayerStyle, width int, color bool
 		}
 		sort.SliceStable(entries, func(i, j int) bool { return entries[i].total > entries[j].total })
 	}
-	maxEntries := 10
+	// One column per 36 cells, at most eight rows.
+	cols := max(1, min(width/36, 4))
+	maxEntries, hidden := cols*8, 0
 	if len(entries) > maxEntries {
-		entries = entries[:maxEntries]
-	}
-	// Two columns when there is room.
-	cols := 1
-	if width >= 64 {
-		cols = 2
+		hidden = len(entries) - maxEntries
+		if res.Options.By == "period" {
+			entries = entries[hidden:] // keep the latest years
+		} else {
+			entries = entries[:maxEntries]
+		}
 	}
 	perCol := (len(entries) + cols - 1) / cols
 	var out []string
@@ -277,9 +317,13 @@ func legendLines(res *analyze.Result, styles []LayerStyle, width int, color bool
 			if color {
 				fmt.Fprintf(&line, "\x1b[38;2;%d;%d;%dm██\x1b[0m ", e.style.Fill.R, e.style.Fill.G, e.style.Fill.B)
 			} else {
-				fmt.Fprintf(&line, "[%s] ", layerGlyph(e.style.Layer.ID))
+				glyph := layerGlyph(e.style.Layer.ID)
+				if e.last > e.first {
+					glyph = layerGlyph(e.first) + "-" + layerGlyph(e.last)
+				}
+				fmt.Fprintf(&line, "%-5s ", "["+glyph+"]")
 			}
-			label := truncate(e.label, 18)
+			label := clipMiddle(e.label, 18)
 			fmt.Fprintf(&line, "%-18s %7s", label, fmtNum(e.total))
 			if c < cols-1 {
 				line.WriteString("   ")
@@ -287,17 +331,12 @@ func legendLines(res *analyze.Result, styles []LayerStyle, width int, color bool
 		}
 		out = append(out, strings.TrimRight(line.String(), " "))
 	}
-	if len(styles) > maxEntries && res.Options.By != "period" {
-		out = append(out, fmt.Sprintf("(%d more layers)", len(styles)-maxEntries))
+	if hidden > 0 && res.Options.By == "period" {
+		out = append(out, "("+plural(hidden, "earlier year")+" not listed)")
+	} else if hidden > 0 {
+		out = append(out, "("+plural(hidden, "smaller layer")+" not listed)")
 	}
 	return out
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func truncate(s string, n int) string {

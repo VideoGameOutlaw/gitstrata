@@ -25,7 +25,7 @@ type builder struct {
 	dir   string
 	files map[string][]string
 	rng   *rand.Rand
-	seed  int64
+	out   bytes.Buffer // git fast-import stream
 	index int
 	start time.Time
 	step  time.Duration
@@ -49,28 +49,11 @@ func Generate(dir string, seed int64, commits int) error {
 		dir:   dir,
 		files: make(map[string][]string),
 		rng:   rand.New(rand.NewSource(seed)),
-		seed:  seed,
 		start: time.Date(2020, 2, 3, 9, 0, 0, 0, time.UTC),
 		step:  (time.Date(2025, 12, 8, 17, 0, 0, 0, time.UTC).Sub(time.Date(2020, 2, 3, 9, 0, 0, 0, time.UTC))) / time.Duration(commits-1),
 	}
 	if err := b.git("init", "-q", "-b", "main"); err != nil {
 		return err
-	}
-	if err := b.git("config", "user.name", "Ada Voss"); err != nil {
-		return err
-	}
-	if err := b.git("config", "user.email", "ada@voss.example"); err != nil {
-		return err
-	}
-	for k, v := range map[string]string{
-		"commit.gpgsign": "false",
-		"tag.gpgSign":    "false",
-		"core.fsync":     "none",
-		"gc.auto":        "0",
-	} {
-		if err := b.git("config", k, v); err != nil {
-			return err
-		}
 	}
 
 	b.files["README.md"] = []string{
@@ -96,56 +79,33 @@ func Generate(dir string, seed int64, commits int) error {
 	b.files["tools/check.rs"] = lines("rs", "check", 54)
 	b.files["docs/field notes.md"] = lines("md", "field", 24)
 	b.files["docs/carte géologique.md"] = lines("md", "carte", 18)
-	if err := b.commit("initial survey"); err != nil {
-		return err
-	}
+	b.commit("initial survey")
 
 	tags := map[int]string{18: "v0.1", 96: "v0.5", 176: "v1.0", 288: "v2.0"}
 	rewriteAt := commits / 2
 	for i := 1; i < commits; i++ {
 		b.index = i
-		if i == 28 {
-			if err := b.rename("web/index.js", "web/app.js", "move web entry point"); err != nil {
-				return err
-			}
-		} else if i == rewriteAt {
-			if err := b.rewrite(); err != nil {
-				return err
-			}
-		} else {
-			if err := b.stepRandom(); err != nil {
-				return err
-			}
+		switch i {
+		case 28:
+			b.rename("web/index.js", "web/app.js", "move web entry point")
+		case rewriteAt:
+			b.rewrite()
+		default:
+			b.stepRandom()
 		}
 		if name, ok := tags[i]; ok {
-			if err := b.git("tag", name); err != nil {
-				return err
-			}
+			fmt.Fprintf(&b.out, "reset refs/tags/%s\nfrom refs/heads/main\n\n", name)
 		}
 	}
-	return nil
-}
-
-func (b *builder) date() string {
-	// A little clock jitter keeps the deposits from looking mechanical.
-	jitter := time.Duration(b.rng.Intn(5)-2) * time.Hour
-	return b.start.Add(time.Duration(b.index) * b.step).Add(jitter).Format(time.RFC3339)
-}
-
-func (b *builder) env() []string {
-	a := authors[b.index%len(authors)]
-	d := b.date()
-	return append(os.Environ(),
-		"GIT_AUTHOR_NAME="+a.name, "GIT_AUTHOR_EMAIL="+a.email,
-		"GIT_COMMITTER_NAME="+a.name, "GIT_COMMITTER_EMAIL="+a.email,
-		"GIT_AUTHOR_DATE="+d, "GIT_COMMITTER_DATE="+d,
-		"GIT_OPTIONAL_LOCKS=0", "LC_ALL=C",
-	)
+	if err := b.git("fast-import", "--quiet"); err != nil {
+		return err
+	}
+	return b.git("reset", "-q", "--hard")
 }
 
 func (b *builder) git(args ...string) error {
 	cmd := exec.Command("git", append([]string{"-C", b.dir}, args...)...)
-	cmd.Env = b.env()
+	cmd.Stdin = &b.out
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -154,35 +114,21 @@ func (b *builder) git(args ...string) error {
 	return nil
 }
 
-func (b *builder) writeAll() error {
-	for p, content := range b.files {
-		full := filepath.Join(b.dir, filepath.FromSlash(p))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
-		}
-		text := strings.Join(content, "\n")
-		if len(content) > 0 {
+// commit writes the whole tree as one commit of the stream.
+func (b *builder) commit(message string) {
+	// A little clock jitter keeps the deposits from looking mechanical.
+	jitter := time.Duration(b.rng.Intn(5)-2) * time.Hour
+	at := b.start.Add(time.Duration(b.index) * b.step).Add(jitter).Unix()
+	a := authors[b.index%len(authors)]
+	fmt.Fprintf(&b.out, "commit refs/heads/main\ncommitter %s <%s> %d +0000\ndata %d\n%s\ndeleteall\n", a.name, a.email, at, len(message), message)
+	for _, p := range b.paths() {
+		text := strings.Join(b.files[p], "\n")
+		if text != "" {
 			text += "\n"
 		}
-		if err := os.WriteFile(full, []byte(text), 0o644); err != nil {
-			return err
-		}
+		fmt.Fprintf(&b.out, "M 100644 inline %s\ndata %d\n%s\n", p, len(text), text)
 	}
-	return nil
-}
-
-func (b *builder) commit(message string) error {
-	// Avoid empty commits by ensuring something changed.
-	if err := b.writeAll(); err != nil {
-		return err
-	}
-	if err := b.git("add", "-A"); err != nil {
-		return err
-	}
-	if err := b.git("commit", "-q", "--allow-empty", "-m", message); err != nil {
-		return err
-	}
-	return nil
+	b.out.WriteByte('\n')
 }
 
 func (b *builder) paths() []string {
@@ -209,85 +155,70 @@ func (b *builder) choose() string {
 	return paths[b.rng.Intn(len(paths))]
 }
 
-func (b *builder) stepRandom() error {
+func (b *builder) stepRandom() {
 	switch n := b.rng.Intn(100); {
 	case n < 46:
 		p := b.choose()
-		base := len(b.files[p])
 		b.files[p] = append(b.files[p], lines(extLang(p), fmt.Sprintf("%s_%d", stem(p), b.index), 2+b.rng.Intn(15))...)
-		_ = base
-		return b.commit(fmt.Sprintf("deposit in %s", p))
+		b.commit(fmt.Sprintf("deposit in %s", p))
 	case n < 62:
 		p := b.choose()
 		if len(b.files[p]) == 0 {
-			return b.stepRandom()
+			b.stepRandom()
+			return
 		}
 		idx := b.rng.Intn(len(b.files[p]))
 		b.files[p][idx] = fmt.Sprintf("%s_line_%d_%d", stem(p), b.index, b.rng.Intn(999))
-		return b.commit(fmt.Sprintf("revise %s", p))
+		b.commit(fmt.Sprintf("revise %s", p))
 	case n < 76:
 		p := b.choose()
 		if len(b.files[p]) < 4 {
-			return b.stepRandom()
+			b.stepRandom()
+			return
 		}
 		start := b.rng.Intn(len(b.files[p]) - 2)
 		count := 1 + b.rng.Intn(len(b.files[p])-start-1)
 		b.files[p] = append(b.files[p][:start], b.files[p][start+count:]...)
-		return b.commit(fmt.Sprintf("erode %s", p))
+		b.commit(fmt.Sprintf("erode %s", p))
 	case n < 88:
 		p := fmt.Sprintf("internal/%s/part_%03d.go", []string{"strata", "render", "survey", "field"}[b.rng.Intn(4)], b.index)
 		b.files[p] = lines("go", fmt.Sprintf("part_%d", b.index), 8+b.rng.Intn(30))
-		return b.commit(fmt.Sprintf("open %s", p))
+		b.commit(fmt.Sprintf("open %s", p))
 	case n < 94:
 		paths := b.paths()
 		if len(paths) < 9 {
-			return b.stepRandom()
+			b.stepRandom()
+			return
 		}
 		p := paths[b.rng.Intn(len(paths))]
 		delete(b.files, p)
-		_ = os.Remove(filepath.Join(b.dir, filepath.FromSlash(p)))
-		return b.commit(fmt.Sprintf("abandon %s", p))
+		b.commit(fmt.Sprintf("abandon %s", p))
 	default:
 		p := b.choose()
 		newp := fmt.Sprintf("moved/%03d_%s", b.index, filepath.Base(p))
 		b.files[newp] = b.files[p]
 		delete(b.files, p)
-		full := filepath.Join(b.dir, filepath.FromSlash(p))
-		newFull := filepath.Join(b.dir, filepath.FromSlash(newp))
-		_ = os.MkdirAll(filepath.Dir(newFull), 0o755)
-		if err := os.Rename(full, newFull); err != nil {
-			return err
-		}
-		return b.commit(fmt.Sprintf("move %s", p))
+		b.commit(fmt.Sprintf("move %s", p))
 	}
 }
 
-func (b *builder) rename(old, new, message string) error {
+func (b *builder) rename(old, new, message string) {
 	content := b.files[old]
 	delete(b.files, old)
 	b.files[new] = content
-	full := filepath.Join(b.dir, filepath.FromSlash(old))
-	newFull := filepath.Join(b.dir, filepath.FromSlash(new))
-	if err := os.MkdirAll(filepath.Dir(newFull), 0o755); err != nil {
-		return err
-	}
-	if err := os.Rename(full, newFull); err != nil {
-		return err
-	}
-	return b.commit(message)
+	b.commit(message)
 }
 
-func (b *builder) rewrite() error {
+func (b *builder) rewrite() {
 	// A deliberate architectural replacement: remove the aging core and lay
 	// down a smaller set of focused modules. This produces a clear unconformity.
 	delete(b.files, "internal/strata/strata.go")
-	_ = os.Remove(filepath.Join(b.dir, "internal/strata/strata.go"))
 	b.files["internal/strata/core.go"] = lines("go", "core", 70)
 	b.files["internal/strata/run.go"] = lines("go", "run", 62)
 	b.files["internal/strata/layers.go"] = lines("go", "layers", 58)
 	b.files["internal/strata/palette.go"] = lines("go", "palette", 44)
 	b.files["internal/strata/erase.go"] = lines("go", "erase", 38)
-	return b.commit("rebuild the strata module")
+	b.commit("rebuild the strata module")
 }
 
 func stem(p string) string {

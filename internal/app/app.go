@@ -37,6 +37,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	noColor := fs.Bool("no-color", false, "disable ANSI colour")
 	verbose := fs.Bool("verbose", false, "print timings to stderr")
 	anonymize := fs.Bool("anonymize", false, "replace author names with Author N")
+	jobs := fs.Int("jobs", 0, "parallel git workers (default: CPUs, at most 8)")
 	version := fs.Bool("version", false, "print version")
 	var exclude stringList
 	fs.Var(&exclude, "exclude", "glob to exclude (repeatable)")
@@ -71,6 +72,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		Interval:  *interval,
 		Exclude:   exclude,
 		Anonymize: *anonymize,
+		Jobs:      *jobs,
 	}
 	if err := opts.Validate(); err != nil {
 		fmt.Fprintf(stderr, "gitstrata: %v\n", err)
@@ -84,6 +86,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		}
 		opts.Since = &t
 	}
+	if *jobs < 0 {
+		fmt.Fprintln(stderr, "gitstrata: --jobs cannot be negative")
+		return 2
+	}
 	if *width < 0 {
 		fmt.Fprintln(stderr, "gitstrata: --width cannot be negative")
 		return 2
@@ -93,6 +99,9 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "gitstrata: %v\n", err)
 		return 1
+	}
+	if n := res.Repo.Redated; n > 0 {
+		fmt.Fprintf(stderr, "gitstrata: note: %d of %d commits have committer dates that contradict history order; they were placed at their predecessor's date\n", n, len(res.Commits))
 	}
 	if *verbose {
 		fmt.Fprintf(stderr, "gitstrata: metadata %s · patches %s · finalise %s · %d commits · %d layers\n",
@@ -137,6 +146,12 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		w = terminalWidth()
 	}
 	color := !*noColor
+	if f, ok := stdout.(*os.File); ok {
+		// Escape sequences do not belong in a pipe or a file.
+		if fi, err := f.Stat(); err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+			color = false
+		}
+	}
 	if _, ok := os.LookupEnv("NO_COLOR"); ok {
 		color = false
 	}
@@ -154,7 +169,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 func reorderArgs(args []string) []string {
 	takesValue := map[string]bool{
 		"by": true, "since": true, "interval": true, "svg": true, "html": true,
-		"theme": true, "width": true, "exclude": true,
+		"theme": true, "width": true, "exclude": true, "jobs": true,
 	}
 	var flags, positional []string
 	for i := 0; i < len(args); i++ {
@@ -177,7 +192,8 @@ func reorderArgs(args []string) []string {
 		}
 		positional = append(positional, a)
 	}
-	return append(flags, positional...)
+	// The separator keeps a path that starts with "-" from becoming a flag.
+	return append(append(flags, "--"), positional...)
 }
 
 func writeFile(path string, data []byte) error {
@@ -220,6 +236,7 @@ Options:
   --exclude GLOB                ignore matching paths (repeatable)
   --anonymize                   replace author names with Author N
   --no-color                    disable ANSI colour
+  --jobs N                      parallel git workers (default: CPUs, at most 8)
   --verbose                     print phase timings to stderr
   --version                     print the version
   -h, --help                    show this help

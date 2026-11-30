@@ -1,6 +1,7 @@
 package render
 
 import (
+	"bytes"
 	"encoding/json"
 	"time"
 
@@ -10,7 +11,7 @@ import (
 // Version is the tool version reported in JSON and the HTML footer.
 const Version = "0.1.0"
 
-const methodText = "Walked `git log --first-parent --reverse -p -U0 -M` in one streaming pass, maintaining per-file run-length line ownership. Each line is attributed to the commit that introduced it; deletions remove that claim. Survivorship is counted per calendar period at every commit. Half-life is a Kaplan-Meier product-limit estimate with right censoring at HEAD. No per-period git blame was used."
+const methodText = "Compared every first-parent commit with its first parent (`git diff-tree -p -U0 -M50%`), maintaining per-file run-length line ownership. Each line is attributed to the commit that introduced it; deletions remove that claim. Survivorship is counted per calendar period at every commit. Half-life is a Kaplan-Meier product-limit estimate with right censoring at HEAD. No per-period git blame was used."
 
 // JSONDoc is the stable machine-readable output.
 type JSONDoc struct {
@@ -38,6 +39,7 @@ type jsonRepo struct {
 	FirstCommit string `json:"first_commit"`
 	LastCommit  string `json:"last_commit"`
 	Commits     int    `json:"commits"`
+	Redated     int    `json:"redated_commits"`
 }
 
 type jsonOptions struct {
@@ -70,6 +72,7 @@ type jsonCommit struct {
 	Index        int    `json:"index"`
 	Hash         string `json:"hash"`
 	Time         string `json:"time"`
+	Recorded     string `json:"recorded_time,omitempty"`
 	Author       string `json:"author"`
 	Subject      string `json:"subject"`
 	Parents      int    `json:"parents"`
@@ -160,6 +163,7 @@ func JSON(res *analyze.Result, theme string) ([]byte, error) {
 			FirstCommit: res.Repo.FirstTime.Format(time.RFC3339),
 			LastCommit:  res.Repo.LastTime.Format(time.RFC3339),
 			Commits:     len(res.Commits),
+			Redated:     res.Repo.Redated,
 		},
 		Options: jsonOptions{
 			By:        res.Options.By,
@@ -190,17 +194,18 @@ func JSON(res *analyze.Result, theme string) ([]byte, error) {
 		})
 	}
 	for _, c := range res.Commits {
+		recorded := ""
+		if c.Redated {
+			recorded = "unusable"
+			if !c.Recorded.IsZero() {
+				recorded = c.Recorded.Format(time.RFC3339)
+			}
+		}
 		doc.Commits = append(doc.Commits, jsonCommit{
-			Index: c.Index, Hash: c.Hash, Time: c.Time.Format(time.RFC3339),
+			Index: c.Index, Hash: c.Hash, Time: c.Time.Format(time.RFC3339), Recorded: recorded,
 			Author: c.Author, Subject: c.Subject, Parents: c.Parents, Period: c.Period,
 			Added: c.Added, Deleted: c.Deleted, Before: c.Before, After: c.After,
 			Unconformity: c.Unconformity,
-		})
-	}
-	for _, s := range res.Snapshots {
-		doc.Snapshots = append(doc.Snapshots, jsonSnapshot{
-			CommitIndex: s.CommitIndex, Hash: s.Hash, Time: s.Time.Format(time.RFC3339),
-			Total: s.Total, Counts: s.Counts,
 		})
 	}
 	for _, t := range res.Tags {
@@ -247,11 +252,39 @@ func JSON(res *analyze.Result, theme string) ([]byte, error) {
 	if doc.Commits == nil {
 		doc.Commits = []jsonCommit{}
 	}
-	if doc.Snapshots == nil {
-		doc.Snapshots = []jsonSnapshot{}
-	}
+	doc.Snapshots = []jsonSnapshot{}
 	if doc.Periods == nil {
 		doc.Periods = []jsonPeriod{}
 	}
-	return json.MarshalIndent(doc, "", "  ")
+	head, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	// The snapshots are written one per line as they are reconstructed, so that
+	// commits times layers counts never exist as Go values. The newline in the
+	// marker cannot occur inside a JSON string.
+	marker := []byte("\n  \"snapshots\": [")
+	at := bytes.Index(head, marker) + len(marker)
+	var out bytes.Buffer
+	out.Write(head[:at])
+	res.EachCounts(func(i int, counts []int32) {
+		s := res.Snapshots[i]
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		out.WriteString("\n    ")
+		line, lerr := json.Marshal(jsonSnapshot{
+			CommitIndex: s.CommitIndex, Hash: s.Hash, Time: s.Time.Format(time.RFC3339),
+			Total: s.Total, Counts: counts,
+		})
+		if lerr != nil {
+			err = lerr
+		}
+		out.Write(line)
+	})
+	if len(res.Snapshots) > 0 {
+		out.WriteString("\n  ")
+	}
+	out.Write(head[at:])
+	return out.Bytes(), err
 }

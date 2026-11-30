@@ -52,9 +52,9 @@ func fixture() *analyze.Result {
 		for _, v := range c {
 			total += int(v)
 		}
-		snaps = append(snaps, analyze.Snapshot{CommitIndex: i, Hash: commits[i].Hash, Time: times[i], Counts: c, Total: total})
+		snaps = append(snaps, analyze.Snapshot{CommitIndex: i, Hash: commits[i].Hash, Time: times[i], Total: total})
 	}
-	return &analyze.Result{
+	res := &analyze.Result{
 		Repo: analyze.Repo{
 			Name: "sample-repo", Head: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", Branch: "main",
 			FirstTime: times[0], LastTime: times[4], CommitCount: 5,
@@ -82,6 +82,8 @@ func fixture() *analyze.Result {
 			BiggestErosion: &analyze.BiggestErosion{CommitIndex: 2, Hash: commits[2].Hash, Time: times[2], Deleted: 80, Before: 190, After: 140, Subject: "erode"},
 		},
 	}
+	res.SetCounts(counts)
+	return res
 }
 
 func TestSVGWellFormed(t *testing.T) {
@@ -166,9 +168,9 @@ func TestSVGWithNoTextLines(t *testing.T) {
 	res := fixture()
 	res.Layers = nil
 	for i := range res.Snapshots {
-		res.Snapshots[i].Counts = nil
 		res.Snapshots[i].Total = 0
 	}
+	res.SetCounts(make([][]int32, len(res.Snapshots)))
 	res.Stats.TotalSurviving = 0
 	res.Stats.Oldest = nil
 	res.Stats.BiggestErosion = nil

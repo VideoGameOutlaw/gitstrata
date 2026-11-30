@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerate the synthetic demo repository and every image in docs/.
-# The generator uses real git commits, so a full run takes a few minutes.
+# The history is written through one git fast-import.
 # Optional overrides: GS_COMMITS, GS_SEED, GS_DOCS, PLAYWRIGHT_DIR.
 set -euo pipefail
 

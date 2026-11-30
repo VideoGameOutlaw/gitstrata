@@ -1,8 +1,8 @@
 // Package lineage stores line ownership as run-length encoded intervals.
 //
 // A Rope is a compressed vector of line owners. Adjacent lines with the same
-// owner are kept in one Run, so editing a file costs time proportional to the
-// number of runs touched, not the number of lines. The ownership of every
+// owner are kept in one Run, so editing a file costs time proportional to its
+// number of runs, not its number of lines. The ownership of every
 // line is fixed at the moment the line is introduced; deleting a line removes
 // that owner's claim.
 package lineage
@@ -38,21 +38,6 @@ func (r Rope) Len() int {
 		n += int(run.N)
 	}
 	return n
-}
-
-// At returns the owner of line i.
-func (r Rope) At(i int) (int32, bool) {
-	if i < 0 {
-		return 0, false
-	}
-	for _, run := range r {
-		n := int(run.N)
-		if i < n {
-			return run.Owner, true
-		}
-		i -= n
-	}
-	return 0, false
 }
 
 // Expand materialises the rope as one owner per line. It is intended for
@@ -135,16 +120,6 @@ func (r Rope) Apply(edits []Edit, owner int32) (Rope, Rope, error) {
 	return out, removed, nil
 }
 
-// ReplaceAll swaps every owner for the supplied owner. It is used when a file
-// is reclassified (for example a path leaves an excluded set).
-func (r Rope) ReplaceAll(owner int32) Rope {
-	out := make(Rope, 0, len(r))
-	for _, run := range r {
-		appendRun(&out, owner, run.N)
-	}
-	return out
-}
-
 func appendRun(dst *Rope, owner int32, n int32) {
 	if n <= 0 {
 		return
@@ -154,13 +129,4 @@ func appendRun(dst *Rope, owner int32, n int32) {
 		return
 	}
 	*dst = append(*dst, Run{Owner: owner, N: n})
-}
-
-// TotalByOwner returns the number of lines per owner in the rope.
-func (r Rope) TotalByOwner() map[int32]int {
-	out := make(map[int32]int)
-	for _, run := range r {
-		out[run.Owner] += int(run.N)
-	}
-	return out
 }

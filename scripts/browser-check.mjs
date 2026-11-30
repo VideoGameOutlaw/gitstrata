@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Browser checks for the generated interactive HTML. Requires Playwright
 // installed outside the repository (see README). This deliberately uses one
-// page and resizes it, because software WebGL is slow and multiple large SVG
+// page and resizes it, because software rendering is slow and multiple large SVG
 // pages can starve the headless browser.
 
 import fs from 'node:fs';

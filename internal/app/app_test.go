@@ -12,17 +12,17 @@ import (
 
 func TestReorderArgs(t *testing.T) {
 	got := reorderArgs([]string{"repo", "--width", "70", "--json"})
-	want := []string{"--width", "70", "--json", "repo"}
+	want := []string{"--width", "70", "--json", "--", "repo"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v want %v", got, want)
 	}
 	got = reorderArgs([]string{"repo", "--by", "author", "--exclude", "vendor/**", "--theme", "night"})
-	want = []string{"--by", "author", "--exclude", "vendor/**", "--theme", "night", "repo"}
+	want = []string{"--by", "author", "--exclude", "vendor/**", "--theme", "night", "--", "repo"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v want %v", got, want)
 	}
 	got = reorderArgs([]string{"--width=70", "repo", "--no-color"})
-	want = []string{"--width=70", "--no-color", "repo"}
+	want = []string{"--width=70", "--no-color", "--", "repo"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v want %v", got, want)
 	}

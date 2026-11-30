@@ -1,6 +1,9 @@
 package gitlog
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -9,35 +12,12 @@ import (
 	"github.com/VideoGameOutlaw/gitstrata/internal/lineage"
 )
 
-func header(hash, author, email string, ct int64, parents, subject string) string {
-	return "\x00" + hash + "\x00" + author + "\x00" + email + "\x00" +
-		itoa(ct) + "\x00" + parents + "\x00" + subject + "\n"
+func readAll(stream string, h Handler) error {
+	return ReadPatches(bufio.NewReader(strings.NewReader(stream)), "", h)
 }
 
-func itoa(v int64) string {
-	if v == 0 {
-		return "0"
-	}
-	neg := v < 0
-	if neg {
-		v = -v
-	}
-	var b [24]byte
-	i := len(b)
-	for v > 0 {
-		i--
-		b[i] = byte('0' + v%10)
-		v /= 10
-	}
-	if neg {
-		i--
-		b[i] = '-'
-	}
-	return string(b[i:])
-}
-
-func TestWalkParsesFileForms(t *testing.T) {
-	stream := header("aaa", "Ada Voss", "ada@example.com", 1700000000, "", "root") + `
+func TestReadPatchesFileForms(t *testing.T) {
+	stream := "\x00aaa\n" + `
 diff --git a/a.txt b/a.txt
 new file mode 100644
 index 0000000..1111111
@@ -103,17 +83,17 @@ diff --git a/mode.txt b/mode.txt
 old mode 100644
 new mode 100755
 `
-	var gotCommit Commit
+	var gotHash string
 	var gotFiles []FileChange
-	err := Walk(strings.NewReader(stream), func(c Commit, fs []FileChange) error {
-		gotCommit, gotFiles = c, fs
+	err := readAll(stream, func(h string, fs []FileChange) error {
+		gotHash, gotFiles = h, fs
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotCommit.Hash != "aaa" || gotCommit.Author != "Ada Voss" || !gotCommit.Time.Equal(time.Unix(1700000000, 0).UTC()) {
-		t.Fatalf("bad commit metadata: %+v", gotCommit)
+	if gotHash != "aaa" {
+		t.Fatalf("hash %q", gotHash)
 	}
 	if len(gotFiles) != 9 {
 		t.Fatalf("got %d files: %+v", len(gotFiles), gotFiles)
@@ -128,7 +108,7 @@ new mode 100755
 	}
 
 	rename := gotFiles[1]
-	if rename.OldPath != "old b.txt" || rename.NewPath != "new c.txt" || !rename.IsRename {
+	if rename.OldPath != "old b.txt" || rename.NewPath != "new c.txt" {
 		t.Fatalf("rename: %+v", rename)
 	}
 	wantEdits := []lineage.Edit{{OldIndex: 1, OldCount: 1, NewCount: 1}, {OldIndex: 3, OldCount: 0, NewCount: 1}}
@@ -149,99 +129,154 @@ new mode 100755
 	if !gotFiles[5].Binary || gotFiles[5].NewPath != "bin.dat" {
 		t.Fatalf("binary: %+v", gotFiles[5])
 	}
-	if !gotFiles[6].Submodule || len(gotFiles[6].Edits) != 0 {
+	if !gotFiles[6].Special || len(gotFiles[6].Edits) != 0 {
 		t.Fatalf("submodule: %+v", gotFiles[6])
 	}
-	if !gotFiles[7].Symlink || len(gotFiles[7].Edits) != 0 {
+	if !gotFiles[7].Special || len(gotFiles[7].Edits) != 0 {
 		t.Fatalf("symlink: %+v", gotFiles[7])
 	}
 	if gotFiles[7].NewPath != "link" {
 		t.Fatalf("symlink path: %+v", gotFiles[7])
 	}
+	mode := gotFiles[8]
+	if mode.OldPath != "mode.txt" || mode.NewPath != "mode.txt" || len(mode.Edits) != 0 || mode.Special || mode.Binary {
+		t.Fatalf("mode change: %+v", mode)
+	}
 }
 
-func TestWalkHunkContentThatLooksLikeHeader(t *testing.T) {
-	stream := header("bbb", "A", "a@b", 1, "p", "subject") + `
+func TestHunkContentThatLooksLikeHeaders(t *testing.T) {
+	stream := "\x00bbb\n" + `
 diff --git a/f b/f
 index 1..2 100644
 --- a/f
 +++ b/f
-@@ -1 +1 @@
----old
-+++new
+@@ -1,3 +1,4 @@
+---- a/x
+--- old
+-@@ -1 +1 @@
++++ b/x
++diff --git a/z b/z
++@@ -9 +9 @@
++END
+\\ No newline at end of file
 `
 	var files []FileChange
-	err := Walk(strings.NewReader(stream), func(c Commit, fs []FileChange) error {
-		files = fs
-		return nil
-	})
-	if err != nil {
+	if err := readAll(strings.ReplaceAll(stream, `\\`, `\`), func(_ string, fs []FileChange) error { files = fs; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 1 || files[0].OldPath != "f" {
+	want := []lineage.Edit{{OldIndex: 0, OldCount: 3, NewCount: 4}}
+	if len(files) != 1 || files[0].OldPath != "f" || !reflect.DeepEqual(files[0].Edits, want) {
 		t.Fatalf("files: %+v", files)
 	}
-	if !reflect.DeepEqual(files[0].Edits, []lineage.Edit{{OldIndex: 0, OldCount: 1, NewCount: 1}}) {
-		t.Fatalf("edits: %+v", files[0].Edits)
+}
+
+func TestSentinelEndsChunk(t *testing.T) {
+	stream := "\x00aaa\n\ndiff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-END\n+END\nEND\n\x00bbb\n\nEND\n"
+	br := bufio.NewReader(strings.NewReader(stream))
+	for _, want := range []string{"aaa", "bbb"} {
+		var got []string
+		if err := ReadPatches(br, "END", func(h string, _ []FileChange) error { got = append(got, h); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, []string{want}) {
+			t.Fatalf("got %v want %s", got, want)
+		}
+	}
+	if err := ReadPatches(br, "END", func(string, []FileChange) error { return nil }); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("missing sentinel: %v", err)
 	}
 }
 
-func TestWalkMultipleCommits(t *testing.T) {
-	stream := header("aaa", "A", "a@b", 1, "", "one") + `
-diff --git a/f b/f
-new file mode 100644
---- /dev/null
-+++ b/f
-@@ -0,0 +1 @@
-+hello
-` + header("bbb", "B", "b@b", 2, "aaa", "two") + `
-diff --git a/f b/f
-index 1..2 100644
---- a/f
-+++ b/f
-@@ -1 +1 @@
--hello
-+goodbye
-`
-	var hashes []string
-	err := Walk(strings.NewReader(stream), func(c Commit, fs []FileChange) error {
-		hashes = append(hashes, c.Hash)
-		return nil
-	})
-	if err != nil {
+func TestTruncatedStreams(t *testing.T) {
+	whole := "\x00aaa\n\ndiff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1,2 +1 @@\n-one\n-two\n+x\nEND\n"
+	for cut := 0; cut < len(whole); cut++ {
+		err := ReadPatches(bufio.NewReader(strings.NewReader(whole[:cut])), "END", func(string, []FileChange) error { return nil })
+		if !errors.Is(err, ErrTruncated) {
+			t.Fatalf("cut at %d: got %v, want truncation", cut, err)
+		}
+	}
+}
+
+func TestHugeLines(t *testing.T) {
+	long := strings.Repeat("x", 1<<20)
+	name := strings.Repeat("d/", 2000) + "f"
+	stream := "\x00aaa\n\ndiff --git a/" + name + " b/" + name + "\nindex 1..2 100644\n--- a/" + name + "\n+++ b/" + name +
+		"\n@@ -1 +1 @@ " + long + "\n-" + long + "\n+" + long + "\n"
+	br := bufio.NewReaderSize(strings.NewReader(stream), 4096)
+	var files []FileChange
+	if err := ReadPatches(br, "", func(_ string, fs []FileChange) error { files = fs; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(hashes, []string{"aaa", "bbb"}) {
-		t.Fatalf("hashes: %v", hashes)
+	if len(files) != 1 || files[0].NewPath != name || files[0].Added != 1 || files[0].Deleted != 1 {
+		t.Fatalf("got %d files", len(files))
 	}
 }
 
-func TestParsePathsWithSpaces(t *testing.T) {
-	o, n := parseDiffGit("a/sp ace.txt b/sp ace.txt")
-	if o != "sp ace.txt" || n != "sp ace.txt" {
-		t.Fatalf("got %q %q", o, n)
+// The path of a block without ---/+++ lines comes from the "diff --git" line,
+// which git does not quote when a name merely contains spaces.
+func TestHeaderOnlyPaths(t *testing.T) {
+	for _, name := range []string{"sp ace.txt", "x b/x", "x and b/y", "a b/a b/a", " ", "trailing ", "b"} {
+		for _, body := range []string{
+			"old mode 100644\nnew mode 100755\n",
+			"index 1..2 100644\nBinary files a/" + name + " and b/" + name + " differ\n",
+			"new file mode 100644\nindex 0..1\n",
+		} {
+			stream := "\x00aaa\n\ndiff --git a/" + name + " b/" + name + "\n" + body
+			var files []FileChange
+			if err := readAll(stream, func(_ string, fs []FileChange) error { files = fs; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if len(files) != 1 || files[0].NewPath != name {
+				t.Fatalf("%q: got %+v", name, files)
+			}
+		}
 	}
-	o, n = parseDiffGit(`"a/od d" "b/od d"`)
-	if o != "od d" || n != "od d" {
-		t.Fatalf("quoted got %q %q", o, n)
-	}
-	o, n, ok := parseBinaryFiles("Binary files a/sp ace.txt and b/sp ace.txt differ")
-	if !ok || o != "sp ace.txt" || n != "sp ace.txt" {
-		t.Fatalf("binary got %q %q %v", o, n, ok)
+	if got := parseDiffGit(`"a/od\td" "b/od\td"`); got != "od\td" {
+		t.Fatalf("quoted got %q", got)
 	}
 }
 
-func TestWalkRejectsContext(t *testing.T) {
-	stream := header("aaa", "A", "a@b", 1, "", "one") + `
-diff --git a/f b/f
-index 1..1 100644
---- a/f
-+++ b/f
-@@ -1 +1 @@
- context
-`
-	err := Walk(strings.NewReader(stream), func(Commit, []FileChange) error { return nil })
-	if err == nil {
+func TestRejectsContext(t *testing.T) {
+	stream := "\x00aaa\n\ndiff --git a/f b/f\nindex 1..1 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n context\n"
+	if err := readAll(stream, func(string, []FileChange) error { return nil }); err == nil {
 		t.Fatal("expected context error")
+	}
+}
+
+func TestReadRaw(t *testing.T) {
+	stream := "\x00aaa\n\n:000000 100644 000 abc A\tplain name\n:120000 000000 def 000 D\t\"tab\\there\"\nEND\n"
+	var got []string
+	err := ReadRaw(bufio.NewReader(strings.NewReader(stream)), "END", func(h string, c RawChange) error {
+		got = append(got, fmt.Sprintf("%s %c %o %o %s %q", h, c.Status, c.OldMode, c.NewMode, c.NewOID, c.Path))
+		return nil
+	})
+	want := []string{`aaa A 0 100644 abc "plain name"`, `aaa D 120000 0 000 "tab\there"`}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%v %q", err, got)
+	}
+}
+
+func TestReadCommits(t *testing.T) {
+	head := func(date, subject string) string {
+		return "commit aaa\n\x00aaa\x00Ada Voss\x00ada@example.com\x00" + date + "\x00p1 p2\x00" + subject + "\n"
+	}
+	got, err := ReadCommits(strings.NewReader(head("1700000000", "root") + head("", "no date") + head("99999999999999999", "far") + head("5", "bad\x1b[31m\xff\u202e") + head("6", strings.Repeat("y", 1<<20))))
+	if err != nil || len(got) != 5 {
+		t.Fatalf("%v %d", err, len(got))
+	}
+	if c := got[0]; c.Author != "Ada Voss" || !c.Time.Equal(time.Unix(1700000000, 0)) || !c.TimeOK || len(c.Parents) != 2 || c.Subject != "root" {
+		t.Fatalf("%+v", c)
+	}
+	if got[1].TimeOK || got[2].TimeOK {
+		t.Fatal("unusable dates must be marked")
+	}
+	if want := "bad\ufffd[31m\ufffd\ufffd"; got[3].Subject != want {
+		t.Fatalf("subject %q want %q", got[3].Subject, want)
+	}
+	if len(got[4].Subject) > 500 {
+		t.Fatal("subject not shortened")
+	}
+	if _, err := ReadCommits(strings.NewReader("\x00aaa\x00Ada")); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("truncated header: %v", err)
 	}
 }

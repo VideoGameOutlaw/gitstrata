@@ -94,9 +94,6 @@ func LanguageFor(p string) string {
 	if v, ok := extLanguages[ext]; ok {
 		return v
 	}
-	if ext == "" {
-		return "Other"
-	}
 	return "Other"
 }
 

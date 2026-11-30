@@ -53,7 +53,7 @@ func KaplanMeier(events, censored map[int64]int) KM {
 		}
 		if d > 0 {
 			survival *= 1 - float64(d)/float64(atRisk)
-			if !found && survival <= 0.5 {
+			if !found && survival <= 0.5+1e-9 { // the product is rounded
 				res.HalfLifeDays = float64(t) / 86400.0
 				found = true
 			}

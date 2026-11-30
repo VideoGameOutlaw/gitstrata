@@ -66,7 +66,7 @@ func HTML(res *analyze.Result, theme string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	jsonText := strings.ReplaceAll(string(raw), "</", "<\\/")
+	jsonText := string(raw) // json.Marshal escapes "<"
 
 	var opt strings.Builder
 	opt.WriteString(`<option value="">All strata</option>`)
@@ -89,14 +89,14 @@ func HTML(res *analyze.Result, theme string) (string, error) {
 	b.WriteString(`<meta name="viewport" content="width=device-width, initial-scale=1">` + "\n")
 	fmt.Fprintf(&b, "<title>%s</title>\n", esc(title))
 	fmt.Fprintf(&b, `<meta name="description" content="%s">`+"\n", esc(desc))
-	fmt.Fprintf(&b, `<meta name="theme-color" content="%s">`+"\n", ThemeColor(theme))
+	fmt.Fprintf(&b, `<meta name="theme-color" content="%s">`+"\n", pal.Paper.Hex())
 	fmt.Fprintf(&b, `<link rel="icon" href="%s">`+"\n", favicon)
 	fmt.Fprintf(&b, `<style>%s</style>`+"\n", htmlCSS(pal))
 	b.WriteString("</head>\n<body>\n")
 	b.WriteString(`<div class="app">` + "\n")
 	b.WriteString(`<header class="bar">` + "\n")
 	b.WriteString(`<div class="brand"><span class="mark">GITSTRATA</span>`)
-	fmt.Fprintf(&b, `<span class="repo">%s · %s commits · %s layers</span></div>`+"\n", esc(res.Repo.Name), fmtNum(len(res.Commits)), fmtNum(len(res.Layers)))
+	fmt.Fprintf(&b, `<span class="repo">%s · %s · %s</span></div>`+"\n", esc(res.Repo.Name), plural(len(res.Commits), "commit"), plural(len(res.Layers), "layer"))
 	b.WriteString(`<div class="controls" role="group" aria-label="Section controls">` + "\n")
 	b.WriteString(`<label for="layer-select">Isolate</label>`)
 	fmt.Fprintf(&b, `<select id="layer-select">%s</select>`+"\n", opt.String())
@@ -106,6 +106,7 @@ func HTML(res *analyze.Result, theme string) (string, error) {
 	b.WriteString(`<main class="sheet" id="sheet">` + "\n")
 	b.WriteString(svg)
 	b.WriteString(`</main>` + "\n")
+	b.WriteString(`<output id="gs-live" class="sr" aria-live="polite"></output>` + "\n")
 	fmt.Fprintf(&b, `<p class="note">%s</p>`+"\n", esc(footerNote))
 	b.WriteString(`<p class="hint">On a narrow screen the sheet pans horizontally.</p>` + "\n")
 	b.WriteString(`</div>` + "\n")
@@ -127,8 +128,8 @@ body{font-family:Georgia,"Times New Roman",serif;line-height:1.4}
 .bar{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;border-bottom:1px solid var(--rule);padding-bottom:9px}
 .brand{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
 .mark{font-size:22px;letter-spacing:5px}
-.repo{font-size:10px;letter-spacing:1.5px;text-transform:uppercase;color:var(--soft)}
-.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:10.5px;letter-spacing:.09em;text-transform:uppercase}
+.repo{font-size:12px;letter-spacing:1.5px;text-transform:uppercase;color:var(--soft)}
+.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;letter-spacing:.09em;text-transform:uppercase}
 select,button{font:inherit;letter-spacing:.06em;color:var(--ink);background:transparent;border:1px solid var(--rule);padding:6px 8px;border-radius:0;cursor:pointer}
 select{max-width:250px;text-transform:none;letter-spacing:0}
 button:hover,select:hover{background:var(--paper2)}
@@ -139,8 +140,9 @@ select:focus-visible,button:focus-visible,.gitstrata-svg:focus-visible{outline:2
 .stratum{cursor:pointer}
 .legend-item{cursor:pointer}
 .legend-item:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.note{margin:10px 0 0;font-size:10px;letter-spacing:.05em;color:var(--soft)}
-.hint{display:none;margin:4px 0 0;font-size:10px;color:var(--soft)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%%);white-space:nowrap}
+.note{margin:10px 0 0;font-size:12px;letter-spacing:.05em;color:var(--soft)}
+.hint{display:none;margin:4px 0 0;font-size:12px;color:var(--soft)}
 @media (max-width:900px){.app{padding:10px 10px 16px}.sheet{overflow-x:auto;overscroll-behavior-x:contain}.sheet svg{min-width:860px}.hint{display:block}}
 @media (max-width:560px){.mark{font-size:18px;letter-spacing:4px}.repo{display:none}.controls{width:100%%;justify-content:flex-start}select{max-width:190px}}
 @media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
@@ -169,7 +171,7 @@ const htmlJS = `
     while(rowEls.length < n){
       var t = document.createElementNS(ns,"text");
       t.setAttribute("font-family","Georgia, 'Times New Roman', serif");
-      t.setAttribute("font-size","8");
+      t.setAttribute("font-size","9.5");
       t.setAttribute("fill", data.ink);
       rows.appendChild(t);
       rowEls.push(t);
@@ -197,21 +199,21 @@ const htmlJS = `
     for(var k=0;k<s.counts.length;k++){ if(s.counts[k]>0){ ranked.push({i:k,c:s.counts[k]}); } }
     ranked.sort(function(a,b){ return b.c-a.c; });
     ranked = ranked.slice(0,4);
-    var h = 22 + ranked.length*11;
+    var h = 24 + ranked.length*13;
     var bx = xp+12;
-    if(bx+192 > data.x1){ bx = xp-192; }
+    if(bx+196 > data.x1){ bx = xp-204; }
     if(bx < data.x0){ bx = data.x0+4; }
     var by = data.y0+10;
-    box.setAttribute("x",bx); box.setAttribute("y",by); box.setAttribute("width","184"); box.setAttribute("height",h);
+    box.setAttribute("x",bx); box.setAttribute("y",by); box.setAttribute("width","192"); box.setAttribute("height",h);
     title.setAttribute("x",bx+8); title.setAttribute("y",by+14);
     title.textContent = s.date + " · " + fmt(s.total) + " lines";
     ensureRows(ranked.length);
     for(var r=0;r<ranked.length;r++){
       var layer = data.layers[ranked[r].i];
       var label = layer ? layer.label : ("Layer "+ranked[r].i);
-      if(label.length>22){ label = label.slice(0,21)+"…"; }
+      if(label.length>26){ label = label.slice(0,25)+"…"; }
       rowEls[r].setAttribute("x",bx+8);
-      rowEls[r].setAttribute("y",by+28+r*11);
+      rowEls[r].setAttribute("y",by+29+r*13);
       rowEls[r].textContent = label + "  " + fmt(ranked[r].c);
     }
     document.getElementById("gs-hover").style.display = "";
@@ -281,18 +283,24 @@ const htmlJS = `
     });
   }
 
-  var kbIndex = 0;
+  var live = document.getElementById("gs-live");
+  function announce(){
+    var s = data.samples[kbIndex], top = 0;
+    for(var k=1;k<s.counts.length;k++){ if(s.counts[k]>s.counts[top]){ top=k; } }
+    live.textContent = title.textContent + (data.layers[top] ? ", mostly " + data.layers[top].label : "");
+  }
+  var kbIndex = -1;
   svg.setAttribute("tabindex","0");
   svg.addEventListener("keydown", function(evt){
     if(!data.samples.length){ return; }
     if(evt.key==="ArrowRight" || evt.key==="ArrowLeft"){
       evt.preventDefault();
       kbIndex = Math.max(0, Math.min(data.samples.length-1, kbIndex + (evt.key==="ArrowRight"?1:-1)));
-      showHover(data.samples[kbIndex].x);
+      showHover(data.samples[kbIndex].x); announce();
     } else if(evt.key==="Home"){
-      evt.preventDefault(); kbIndex=0; showHover(data.samples[0].x);
+      evt.preventDefault(); kbIndex=0; showHover(data.samples[0].x); announce();
     } else if(evt.key==="End"){
-      evt.preventDefault(); kbIndex=data.samples.length-1; showHover(data.samples[kbIndex].x);
+      evt.preventDefault(); kbIndex=data.samples.length-1; showHover(data.samples[kbIndex].x); announce();
     } else if(evt.key==="Escape"){
       hideHover();
     }

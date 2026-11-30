@@ -25,11 +25,11 @@ func BuildSamples(res *analyze.Result, max int) []Sample {
 		return nil
 	}
 	if max <= 0 || n <= max {
-		out := make([]Sample, n)
-		for i, s := range res.Snapshots {
-			out[i] = Sample{CommitIndex: s.CommitIndex, Time: s.Time, Total: s.Total, Counts: s.Counts}
+		idx := make([]int, n)
+		for i := range idx {
+			idx[i] = i
 		}
-		return out
+		return samplesAt(res, idx)
 	}
 	selected := make(map[int]struct{})
 	selected[0] = struct{}{}
@@ -68,10 +68,15 @@ func BuildSamples(res *analyze.Result, max int) []Sample {
 		idx = append(idx, i)
 	}
 	sort.Ints(idx)
+	return samplesAt(res, idx)
+}
+
+func samplesAt(res *analyze.Result, idx []int) []Sample {
+	counts := res.CountsAt(idx)
 	out := make([]Sample, len(idx))
 	for k, i := range idx {
 		s := res.Snapshots[i]
-		out[k] = Sample{CommitIndex: s.CommitIndex, Time: s.Time, Total: s.Total, Counts: s.Counts}
+		out[k] = Sample{CommitIndex: s.CommitIndex, Time: s.Time, Total: s.Total, Counts: counts[k]}
 	}
 	return out
 }
@@ -94,6 +99,11 @@ func NewGeom(samples []Sample, layers int, maxTotal int, x0, x1, y0, y1 float64)
 	if g.Max < 1 {
 		g.Max = 1
 	}
+	if len(samples) == 1 {
+		// One commit still makes a layer with a left and a right side.
+		samples = append(samples, samples[0])
+		g.Samples = samples
+	}
 	times := make([]time.Time, len(samples))
 	prev := samples[0].Time
 	for i, s := range samples {
@@ -106,15 +116,14 @@ func NewGeom(samples []Sample, layers int, maxTotal int, x0, x1, y0, y1 float64)
 	}
 	first := times[0]
 	last := times[len(times)-1]
-	// If clock skew made every timestamp equal, give the section a nominal
-	// span so it still has a left and right side.
-	if !last.After(first) {
-		last = first.Add(time.Second)
-	}
 	span := last.Sub(first)
 	g.X = make([]float64, len(samples))
 	for i, t := range times {
-		g.X[i] = x0 + float64(t.Sub(first))/float64(span)*(x1-x0)
+		at := float64(i) / float64(len(samples)-1) // all at one instant: spread evenly
+		if span > 0 {
+			at = float64(t.Sub(first)) / float64(span)
+		}
+		g.X[i] = x0 + at*(x1-x0)
 	}
 	g.Bounds = make([][]float64, len(samples))
 	scale := (y1 - y0) / float64(g.Max)
@@ -177,20 +186,14 @@ func (g *Geom) TopYAt(x float64) float64 {
 	return g.Bounds[i][len(g.Bounds[i])-1]
 }
 
-// XForTime maps a timestamp into the chart, clamped to its bounds.
-func (g *Geom) XForTime(t time.Time) (float64, bool) {
-	if len(g.Samples) == 0 {
-		return g.X0, false
-	}
-	first := g.Samples[0].Time
-	last := g.Samples[len(g.Samples)-1].Time
-	if !last.After(first) {
-		last = first.Add(time.Second)
-	}
-	if t.Before(first) || t.After(last) {
+// XForCommit returns the position of a commit, or of the sample before it when
+// the commit was thinned out.
+func (g *Geom) XForCommit(ci int) (float64, bool) {
+	i := sort.Search(len(g.Samples), func(i int) bool { return g.Samples[i].CommitIndex > ci }) - 1
+	if i < 0 {
 		return 0, false
 	}
-	return g.X0 + float64(t.Sub(first))/float64(last.Sub(first))*(g.X1-g.X0), true
+	return g.X[i], true
 }
 
 // AxisTick is one labelled x-axis position.
@@ -200,55 +203,50 @@ type AxisTick struct {
 	X     float64
 }
 
-// AxisTicks produces a readable set of date labels for the chart width.
+var axisSteps = []struct {
+	years, months, days int
+	format              string
+}{
+	{0, 0, 1, "2 Jan 2006"}, {0, 0, 2, "2 Jan 2006"}, {0, 0, 5, "2 Jan 2006"}, {0, 0, 14, "2 Jan 2006"},
+	{0, 1, 0, "Jan 2006"}, {0, 2, 0, "Jan 2006"}, {0, 3, 0, "Jan 2006"}, {0, 6, 0, "Jan 2006"},
+	{1, 0, 0, "2006"}, {2, 0, 0, "2006"}, {5, 0, 0, "2006"}, {10, 0, 0, "2006"}, {20, 0, 0, "2006"},
+	{50, 0, 0, "2006"}, {100, 0, 0, "2006"}, {500, 0, 0, "2006"}, {1000, 0, 0, "2006"},
+}
+
+// AxisTicks produces a readable set of date labels for the chart width: the
+// finest calendar step that gives at most maxTicks labels. A section that is
+// too short for two labels gets the dates of its ends.
 func AxisTicks(first, last time.Time, maxTicks int, x0, x1 float64) []AxisTick {
-	if maxTicks < 2 {
-		maxTicks = 2
-	}
-	span := last.Sub(first)
-	unit := "year"
-	stepN := 1
-	if span < 3*365*24*time.Hour {
-		unit = "month"
-	}
-	var raw []time.Time
-	var label func(time.Time) string
-	if unit == "year" {
-		start := time.Date(first.Year(), 1, 1, 0, 0, 0, 0, time.UTC)
-		if !start.After(first) {
-			start = start.AddDate(1, 0, 0)
+	for _, step := range axisSteps {
+		var t time.Time
+		switch {
+		case step.days > 0:
+			t = time.Date(first.Year(), first.Month(), first.Day(), 0, 0, 0, 0, time.UTC)
+		case step.months > 0:
+			m := (int(first.Month())-1)/step.months*step.months + 1
+			t = time.Date(first.Year(), time.Month(m), 1, 0, 0, 0, 0, time.UTC)
+		default:
+			t = time.Date(first.Year()/step.years*step.years, 1, 1, 0, 0, 0, 0, time.UTC)
 		}
-		end := last
-		for t := start; !t.After(end); t = t.AddDate(1, 0, 0) {
-			raw = append(raw, t)
-		}
-		label = func(t time.Time) string { return t.Format("2006") }
-	} else {
-		start := time.Date(first.Year(), first.Month(), 1, 0, 0, 0, 0, time.UTC)
-		start = start.AddDate(0, 1, 0)
-		end := last
-		for t := start; !t.After(end); t = t.AddDate(0, 1, 0) {
-			raw = append(raw, t)
-		}
-		label = func(t time.Time) string {
-			if t.Month() == time.January {
-				return t.Format("2006")
+		var out []AxisTick
+		for ; !t.After(last) && len(out) <= maxTicks; t = t.AddDate(step.years, step.months, step.days) {
+			if x, ok := timeX(first, last, t, x0, x1); ok {
+				out = append(out, AxisTick{Time: t, Label: t.Format(step.format), X: x})
 			}
-			return t.Format("Jan")
 		}
-	}
-	if len(raw) > maxTicks {
-		stepN = int(math.Ceil(float64(len(raw)) / float64(maxTicks)))
-	}
-	var out []AxisTick
-	for i := 0; i < len(raw); i += stepN {
-		x, ok := timeX(first, last, raw[i], x0, x1)
-		if !ok {
+		if len(out) > maxTicks {
 			continue
 		}
-		out = append(out, AxisTick{Time: raw[i], Label: label(raw[i]), X: x})
+		if len(out) >= 2 {
+			return out
+		}
+		break
 	}
-	return out
+	const day = "2 Jan 2006"
+	if first.Format(day) == last.Format(day) {
+		return []AxisTick{{Time: first, Label: first.Format(day), X: (x0 + x1) / 2}}
+	}
+	return []AxisTick{{Time: first, Label: first.Format(day), X: x0}, {Time: last, Label: last.Format(day), X: x1}}
 }
 
 func timeX(first, last time.Time, t time.Time, x0, x1 float64) (float64, bool) {
@@ -280,6 +278,14 @@ func fmtNum(n int) string {
 		s = "," + part + s
 	}
 	return s
+}
+
+// plural formats a count with its noun.
+func plural(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmtNum(n) + " " + noun + "s"
 }
 
 func itoa(n int) string {
