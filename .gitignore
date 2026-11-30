@@ -1,0 +1,25 @@
+# build output
+/gitstrata
+/dist/
+/target/
+*.exe
+*.test
+*.out
+
+# test artifacts
+/test-results/
+/coverage/
+/playwright-report/
+
+# dependency folders (used only by optional screenshot tooling)
+node_modules/
+
+# editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# scratch
+/tmp/
+*.log
